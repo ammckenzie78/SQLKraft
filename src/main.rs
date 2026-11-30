@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use eframe::egui;
-use sqlkraft::{app, capture};
+use sqlkraft::{app, capture, crash};
 
 /// 256x256 RGBA rendered from packaging/sqlkraft.svg by build.rs.
 const ICON_RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon-256.rgba"));
@@ -29,6 +29,7 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    crash::install();
     capture::install();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
