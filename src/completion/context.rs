@@ -11,7 +11,7 @@ pub enum Clause {
     /// After FROM / JOIN / UPDATE / INTO / TABLE: tables and views, and table-valued functions
     /// when `tvf` (FROM, JOIN, APPLY).
     Objects { tvf: bool },
-    /// After EXEC / EXECUTE.
+    /// After EXEC / EXECUTE, and PROC / PROCEDURE (`ALTER PROCEDURE |`).
     Procedures,
     /// After USE.
     Databases,
@@ -19,6 +19,18 @@ pub enum Clause {
     Expression,
     /// Anywhere else: keywords and functions.
     General,
+    /// Where an EXEC's next argument goes (`EXEC dbo.P |`, `EXEC dbo.P @a = 1, @|`): the
+    /// procedure's parameters, from [`Context::call`].
+    Parameters,
+}
+
+/// The procedure an `EXEC` statement runs, as far as the caret.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcCall {
+    /// `[db.][schema.]name`, unquoted; an empty part is `db..name`.
+    pub parts: Vec<String>,
+    /// Parameters already given by name (`@a = 1`), lower-cased.
+    pub named: Vec<String>,
 }
 
 /// A table (or view, or table-valued function) named in the statement, with its alias.
@@ -60,6 +72,8 @@ pub struct Context {
     /// Tables of the batch's other statements, nearest first: only for resolving `x.` when the
     /// statement itself has no `x`.
     pub other_tables: Vec<TableRef>,
+    /// With [`Clause::Parameters`]: the procedure whose parameters go here.
+    pub call: Option<ProcCall>,
 }
 
 /// A significant token of the batch.
@@ -265,7 +279,7 @@ fn clause(before: &[T]) -> Clause {
     if prev.kw_in(&["UPDATE", "INTO", "TABLE", "MERGE", "DELETE"]) {
         return Clause::Objects { tvf: false };
     }
-    if prev.kw_in(&["EXEC", "EXECUTE"]) {
+    if prev.kw_in(&["EXEC", "EXECUTE", "PROC", "PROCEDURE"]) {
         return Clause::Procedures;
     }
     if prev.kw("USE") {
@@ -293,14 +307,58 @@ fn clause(before: &[T]) -> Clause {
     Clause::General
 }
 
+/// The procedure and arguments of an `EXEC` statement whose tokens up to the caret are
+/// `before`, when the caret is where the next argument goes: right after the procedure's name,
+/// or after a `,`.
+fn proc_call(before: &[T]) -> Option<ProcCall> {
+    if !before.first()?.kw_in(&["EXEC", "EXECUTE"]) {
+        return None;
+    }
+    let mut i = 1;
+    // `EXEC @rc = dbo.P`
+    if before.get(i).is_some_and(|t| t.kind == Tok::Variable) && before.get(i + 1).is_some_and(|t| t.op("=")) {
+        i += 2;
+    }
+    let mut parts = Vec::new();
+    loop {
+        let t = before.get(i)?;
+        if !wordish(t.kind) {
+            return None;
+        }
+        parts.push(unquote(t.text));
+        i += 1;
+        if !is_dot(before.get(i)) {
+            break;
+        }
+        i += 1;
+        // `db..P`: the default schema.
+        while is_dot(before.get(i)) {
+            parts.push(String::new());
+            i += 1;
+        }
+    }
+    let args = &before[i..];
+    if !args.last().is_none_or(|t| t.op(",")) {
+        return None;
+    }
+    let named = args
+        .windows(2)
+        .filter(|w| w[0].kind == Tok::Variable && w[1].op("="))
+        .map(|w| w[0].text.to_lowercase())
+        .collect();
+    Some(ProcCall { parts, named })
+}
+
 /// The completion context at byte offset `caret`, or `None` where nothing should be offered
-/// (inside a string, a comment, a number or a variable).
+/// (inside a string, a comment, a number, or a variable other than an EXEC's parameter name).
 pub fn context(text: &str, caret: usize) -> Option<Context> {
     let mut caret = caret.min(text.len());
     while !text.is_char_boundary(caret) {
         caret -= 1;
     }
     let toks = sql::tokenize(text);
+    // The caret is in (or at the end of) a variable: only an EXEC's parameter name is completed.
+    let mut in_var = false;
     for (k, r) in &toks {
         let s = &text[r.clone()];
         let inside = r.start < caret && caret < r.end;
@@ -308,15 +366,17 @@ pub fn context(text: &str, caret: usize) -> Option<Context> {
         match k {
             Tok::String if inside || (at_end && !closed_string(s)) => return None,
             Tok::Comment if inside || (at_end && (s.starts_with("--") || s.len() < 4 || !s.ends_with("*/"))) => return None,
-            Tok::Number | Tok::Variable if inside || at_end => return None,
+            Tok::Number if inside || at_end => return None,
+            Tok::Variable if inside || at_end => in_var = true,
             _ => {}
         }
     }
 
     // The word under the caret, whole (a caret mid-word replaces all of it).
+    let word_tok = |k: Tok| wordish(k) || (in_var && k == Tok::Variable);
     let wi = toks
         .iter()
-        .position(|(k, r)| wordish(*k) && r.start < caret && caret <= r.end)
+        .position(|(k, r)| word_tok(*k) && r.start < caret && caret <= r.end)
         .or_else(|| toks.iter().position(|(k, r)| wordish(*k) && r.start == caret));
     let (word, prefix, bracketed) = match wi {
         Some(i) => {
@@ -379,7 +439,12 @@ pub fn context(text: &str, caret: usize) -> Option<Context> {
         None => 0,
     };
     let stmt_start = ids.iter().position(|&id| id == here).unwrap_or(before_n).min(before_n);
-    let clause = clause(&sig[stmt_start..before_n]);
+    let call = proc_call(&sig[stmt_start..before_n])
+        .filter(|_| qualifier.is_empty() && !bracketed && (prefix.is_empty() || prefix.starts_with('@')));
+    if in_var && call.is_none() {
+        return None;
+    }
+    let clause = if call.is_some() { Clause::Parameters } else { clause(&sig[stmt_start..before_n]) };
 
     let mut tables = Vec::new();
     let mut other: Vec<(usize, TableRef)> = Vec::new();
@@ -405,5 +470,6 @@ pub fn context(text: &str, caret: usize) -> Option<Context> {
         clause,
         tables,
         other_tables: other.into_iter().map(|(_, r)| r).collect(),
+        call,
     })
 }

@@ -7,8 +7,8 @@ mod context;
 mod suggest;
 pub mod values;
 
-pub use catalog::{Catalog, Column, DbObject, Literal, ObjKind, has_ddl};
-pub use context::{Clause, Context, TableRef, context, unquote};
+pub use catalog::{Catalog, Column, DbObject, Literal, ObjKind, Param, has_ddl};
+pub use context::{Clause, Context, ProcCall, TableRef, context, unquote};
 pub use suggest::{MAX_ITEMS, Metadata, Suggestions, suggest};
 
 use crate::sql::{KEYWORDS, quote_ident};
@@ -26,6 +26,8 @@ pub enum Kind {
     Database,
     /// A column's value (experimental value suggestions).
     Value,
+    /// A stored procedure's parameter, in an EXEC's arguments.
+    Parameter,
 }
 
 impl Kind {
@@ -40,6 +42,7 @@ impl Kind {
             Kind::Schema => "schema",
             Kind::Database => "database",
             Kind::Value => "value",
+            Kind::Parameter => "parameter",
         }
     }
 }
@@ -59,21 +62,37 @@ pub struct Item {
 }
 
 
-/// How well `name` matches what was typed: 0 exact, 1 prefix, 2 segments (`cuid` →
-/// `CustomerId`, `ord_li` → `order_lines`), `None` not at all. Case-insensitive.
+/// How well `name` matches what was typed, best first, case-insensitive:
+/// - 0: exact;
+/// - 1: prefix (`cust` → `CustomerId`);
+/// - 2: segments from the start (`cuid` → `CustomerId`, `ord_li` → `order_lines`);
+/// - 3: segments from a later word (`id` → `CustomerId`, `lines` → `order_lines`);
+/// - 4: anywhere in the name (`tome` → `CustomerId`);
+///
+/// 3 and 4 need at least two typed characters.
+/// - `None`: not at all.
 pub fn score(prefix: &str, name: &str) -> Option<u8> {
     if prefix.is_empty() {
         return Some(1);
     }
     let (p, n) = (prefix.to_lowercase(), name.to_lowercase());
     if p == n {
-        Some(0)
-    } else if n.starts_with(&p) {
-        Some(1)
+        return Some(0);
+    }
+    if n.starts_with(&p) {
+        return Some(1);
+    }
+    let segs: Vec<Vec<char>> = segments(name).iter().map(|s| s.to_lowercase().chars().collect()).collect();
+    let squeezed: Vec<char> = p.chars().filter(|c| !matches!(c, '_' | ' ')).collect();
+    if segment_match(&squeezed, &segs) {
+        Some(2)
+    } else if p.chars().count() < 2 {
+        // One letter would match almost everything.
+        None
+    } else if (1..segs.len()).any(|j| segment_match(&squeezed, &segs[j..])) {
+        Some(3)
     } else {
-        let segs: Vec<Vec<char>> = segments(name).iter().map(|s| s.to_lowercase().chars().collect()).collect();
-        let p: Vec<char> = p.chars().filter(|c| !matches!(c, '_' | ' ')).collect();
-        segment_match(&p, &segs).then_some(2)
+        n.contains(&p).then_some(4)
     }
 }
 

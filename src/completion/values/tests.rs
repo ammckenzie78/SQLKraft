@@ -23,6 +23,7 @@ fn places() -> Catalog {
             &["dbo", "PlaceView", "City", "nvarchar", "100", "0", "0", "1", "nvarchar", "0"],
             &["geo", "Towns", "Name", "varchar", "50", "0", "0", "0", "varchar", "0"],
         ]),
+        vec![],
     )
 }
 

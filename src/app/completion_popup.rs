@@ -18,12 +18,12 @@ use tokio::sync::oneshot::{self, error::TryRecvError};
 use super::query_tab::QueryTab;
 use super::{ConnState, SqlKraftApp, keys};
 use crate::completion::values::{self as vals, Resolved};
-use crate::completion::{self, Catalog, Item, Metadata};
+use crate::completion::{self, Catalog, Clause, Item, Metadata};
 use crate::db::{Cell, ConnectionInfo, FetchResult, Repaint, Session};
 
 mod list;
 mod values;
-use list::popup;
+use list::{ellipsize, popup};
 use values::{ValueCache, ValueOpts};
 
 const REFRESH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::R);
@@ -36,9 +36,10 @@ const WIDTH: f32 = 460.0;
 // ---------------------------------------------------------------------------------------------
 
 enum Entry {
-    Loading { rx: [Option<oneshot::Receiver<FetchResult>>; 3], rows: [Option<Vec<Vec<Cell>>>; 3] },
+    Loading { rx: [Option<oneshot::Receiver<FetchResult>>; 4], rows: [Option<Vec<Vec<Cell>>>; 4] },
     Loaded(Catalog),
-    Failed,
+    /// Why loading failed; kept (and shown) until retried with Ctrl+Space or refreshed.
+    Failed(String),
 }
 
 /// Catalogs per (connection, database), shared by every tab on the same connection, and the
@@ -99,12 +100,27 @@ impl MetaCache {
         self.entries.values().any(|e| matches!(e, Entry::Loading { .. }))
     }
 
+    /// What the list says about `db` when its catalog isn't there: still loading, or why it
+    /// failed.
+    fn notice(&self, key: &str, db: &str) -> Option<String> {
+        match self.entries.get(&(key.to_string(), db.to_lowercase()))? {
+            Entry::Loading { .. } => Some(format!("Loading IntelliSense for {db}…")),
+            Entry::Failed(why) => Some(format!("Couldn't load IntelliSense for {db}: {why} (Ctrl+Space retries)")),
+            Entry::Loaded(_) => None,
+        }
+    }
+
+    /// Forgets the failed loads of a connection, so they are tried again.
+    fn retry_failed(&mut self, key: &str) {
+        self.entries.retain(|(k, _), e| k != key || !matches!(e, Entry::Failed(_)));
+    }
+
     /// Collects finished catalog queries; called every frame.
     pub(super) fn poll(&mut self) {
         self.values.poll();
         for entry in self.entries.values_mut() {
             let Entry::Loading { rx, rows } = entry else { continue };
-            let mut failed = false;
+            let mut failed = None;
             for (slot, out) in rx.iter_mut().zip(rows.iter_mut()) {
                 let Some(r) = slot else { continue };
                 match r.try_recv() {
@@ -112,15 +128,20 @@ impl MetaCache {
                         *out = Some(data);
                         *slot = None;
                     }
-                    Ok(Err(_)) | Err(TryRecvError::Closed) => failed = true,
+                    Ok(Err(e)) => failed = Some(one_line(&format!("{e:#}"))),
+                    // The server's own error, if there is one, says more.
+                    Err(TryRecvError::Closed) => {
+                        failed.get_or_insert_with(|| "the connection closed before it finished".into());
+                    }
                     Err(TryRecvError::Empty) => {}
                 }
             }
-            if failed {
-                *entry = Entry::Failed;
-            } else if let [Some(_), Some(_), Some(_)] = rows {
-                let [Some(s), Some(o), Some(c)] = std::mem::take(rows) else { continue };
-                *entry = Entry::Loaded(Catalog::from_rows(s, o, c));
+            if let Some(why) = failed {
+                tracing::warn!("IntelliSense catalog load failed: {why}");
+                *entry = Entry::Failed(why);
+            } else if let [Some(_), Some(_), Some(_), Some(_)] = rows {
+                let [Some(s), Some(o), Some(c), Some(p)] = std::mem::take(rows) else { continue };
+                *entry = Entry::Loaded(Catalog::from_rows(s, o, c, p));
             }
         }
     }
@@ -160,6 +181,8 @@ pub(super) struct CompletionState {
     visible: bool,
     selected: usize,
     items: Vec<Item>,
+    /// Shown above the items: a catalog that is loading or failed to load.
+    notice: Option<String>,
     /// Char range of the word the items replace.
     word: Range<usize>,
     prefix: String,
@@ -212,7 +235,7 @@ pub(super) fn before_edit(ctx: &egui::Context, editor: Id, st: &CompletionState)
             // Some platforms also send the space as text.
             i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == " "));
         }
-        if st.visible {
+        if st.visible && !st.items.is_empty() {
             let page = ROWS as isize;
             keys.moves = take_unmodified(i, Key::ArrowDown) as isize - take_unmodified(i, Key::ArrowUp) as isize
                 + page * (take_unmodified(i, Key::PageDown) as isize - take_unmodified(i, Key::PageUp) as isize);
@@ -220,6 +243,8 @@ pub(super) fn before_edit(ctx: &egui::Context, editor: Id, st: &CompletionState)
             let complete = st.items.get(st.selected).is_some_and(|it| it.insert.eq_ignore_ascii_case(&st.prefix));
             let enter = if complete { 0 } else { take_unmodified(i, Key::Enter) };
             keys.accept = enter + take_unmodified(i, Key::Tab) > 0;
+        }
+        if st.visible {
             keys.dismiss = take_unmodified(i, Key::Escape) > 0;
         }
     });
@@ -278,6 +303,11 @@ pub(super) fn after_edit(
     let at = char_to_byte(text, caret);
     // Without a connection there are still keywords and functions.
     let key = tab.session.as_ref().map(|s| conn_key(&s.info));
+    if keys.invoke
+        && let Some(k) = &key
+    {
+        cache.retry_failed(k);
+    }
     let mut missing: Vec<String> = Vec::new();
     // Experimental: where a column's value goes, that column (`None` until its catalog loads).
     let value = match (opts.values.on, &key) {
@@ -319,7 +349,12 @@ pub(super) fn after_edit(
         if st.active && !quoted && prefix.is_empty() && !qualified {
             st.active = false;
         } else if !st.active && opts.auto_popup && typed && st.dismissed_at != Some(word.start) {
-            st.active = quoted || after_dot || prefix.chars().filter(|c| c.is_alphanumeric() || *c == '_').count() >= 2;
+            // An EXEC's parameters open on the `@`.
+            let param = cx.as_ref().is_some_and(|c| c.clause == Clause::Parameters) && prefix.starts_with('@');
+            st.active = quoted
+                || after_dot
+                || param
+                || prefix.chars().filter(|c| c.is_alphanumeric() || *c == '_').count() >= 2;
         }
     } else if st.active && word.start != st.word.start {
         // The caret moved to another word.
@@ -357,6 +392,7 @@ pub(super) fn after_edit(
     if cache.loading() || busy {
         ctx.request_repaint_after(Duration::from_millis(if busy { 50 } else { 100 }));
     }
+    st.notice = key.as_deref().and_then(|k| missing.iter().find_map(|db| cache.notice(k, db)));
     if word.start != st.word.start || prefix != st.prefix {
         st.selected = 0;
     }
@@ -376,7 +412,7 @@ pub(super) fn after_edit(
     let chosen = if keys.accept && n > 0 {
         Some(st.selected.min(n - 1))
     } else {
-        st.visible = n > 0;
+        st.visible = n > 0 || st.notice.is_some();
         // Keep focus on Esc from the very next frame (the TextEdit only updates it as it runs).
         let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: st.visible };
         ctx.memory_mut(|m| m.set_focus_lock_filter(editor, filter));
@@ -398,8 +434,14 @@ fn close(st: &mut CompletionState) {
     st.active = false;
     st.visible = false;
     st.items.clear();
+    st.notice = None;
     st.selected = 0;
     st.explicit = false;
+}
+
+/// An error on one line, at most 300 characters.
+fn one_line(s: &str) -> String {
+    ellipsize(&s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "), 300)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -446,5 +488,76 @@ impl SqlKraftApp {
             self.refresh_completion();
             ui.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty cache. The runtime only serves value suggestions, which these tests don't use.
+    fn new_cache() -> MetaCache {
+        static RT: std::sync::LazyLock<tokio::runtime::Runtime> =
+            std::sync::LazyLock::new(|| tokio::runtime::Builder::new_current_thread().build().unwrap());
+        MetaCache::new(RT.handle().clone(), std::sync::Arc::new(|| {}))
+    }
+
+    /// A cache entry loading from three channels the test answers.
+    fn loading(cache: &mut MetaCache, key: &str, db: &str) -> [oneshot::Sender<FetchResult>; 4] {
+        let (a, ra) = oneshot::channel();
+        let (b, rb) = oneshot::channel();
+        let (c, rc) = oneshot::channel();
+        let (d, rd) = oneshot::channel();
+        cache.entries.insert(
+            (key.into(), db.to_lowercase()),
+            Entry::Loading { rx: [Some(ra), Some(rb), Some(rc), Some(rd)], rows: Default::default() },
+        );
+        [a, b, c, d]
+    }
+
+    #[test]
+    fn a_failed_load_says_why_and_ctrl_space_retries() {
+        let mut cache = new_cache();
+        let [schemas, objects, columns, _params] = loading(&mut cache, "srv", "Sales");
+        assert_eq!(cache.notice("srv", "sales").as_deref(), Some("Loading IntelliSense for sales…"));
+
+        let _ = schemas.send(Ok((vec![], vec![])));
+        let _ = objects.send(Err(anyhow::anyhow!("Msg 916, Level 14\nThe server principal is not able to access the database")));
+        drop(columns);
+        cache.poll();
+        let notice = cache.notice("srv", "Sales").expect("a notice");
+        assert!(notice.starts_with("Couldn't load IntelliSense for Sales: "), "{notice}");
+        assert!(notice.contains("not able to access the database"), "{notice}");
+        assert!(!notice.contains('\n'), "one line: {notice}");
+        assert!(notice.ends_with("(Ctrl+Space retries)"), "{notice}");
+        assert!(cache.get("srv", "Sales").is_none());
+
+        // Retrying forgets only this connection's failures.
+        let _other = loading(&mut cache, "other", "Sales");
+        cache.retry_failed("srv");
+        assert!(cache.notice("srv", "Sales").is_none(), "forgotten, so the next lookup loads it again");
+        assert!(cache.notice("other", "Sales").is_some());
+    }
+
+    #[test]
+    fn a_closed_connection_is_a_failure_too() {
+        let mut cache = new_cache();
+        drop(loading(&mut cache, "srv", "db"));
+        cache.poll();
+        assert_eq!(
+            cache.notice("srv", "db").as_deref(),
+            Some("Couldn't load IntelliSense for db: the connection closed before it finished (Ctrl+Space retries)")
+        );
+    }
+
+    #[test]
+    fn a_finished_load_has_no_notice() {
+        let mut cache = new_cache();
+        for tx in loading(&mut cache, "srv", "db") {
+            let _ = tx.send(Ok((vec![], vec![])));
+        }
+        cache.poll();
+        assert!(cache.notice("srv", "db").is_none());
+        assert!(cache.get("srv", "db").is_some());
     }
 }

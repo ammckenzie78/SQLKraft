@@ -14,12 +14,13 @@ fn kind_color(kind: Kind, dark: bool) -> Color32 {
         Kind::Procedure => ((220, 180, 100), (150, 90, 0)),
         Kind::Schema | Kind::Database => ((200, 200, 120), (110, 110, 0)),
         Kind::Value => ((214, 157, 133), (163, 21, 21)),
+        Kind::Parameter => ((240, 160, 120), (170, 70, 20)),
     };
     let (r, g, b) = if dark { d } else { l };
     Color32::from_rgb(r, g, b)
 }
 
-fn ellipsize(s: &str, max: usize) -> String {
+pub(super) fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max - 1).collect::<String>()) }
 }
 
@@ -30,7 +31,8 @@ pub(super) fn popup(ctx: &egui::Context, editor: Id, output: &TextEditOutput, st
         return None;
     }
     let row_h = 20.0;
-    let height = row_h * st.items.len().min(ROWS) as f32 + 8.0;
+    let notice_h = if st.notice.is_some() { 2.0 * row_h } else { 0.0 };
+    let height = row_h * st.items.len().min(ROWS) as f32 + notice_h + 8.0;
     let (pos, pivot) = if at.bottom() + height > ctx.content_rect().bottom() {
         (at.left_top(), Align2::LEFT_BOTTOM)
     } else {
@@ -43,6 +45,14 @@ pub(super) fn popup(ctx: &egui::Context, editor: Id, output: &TextEditOutput, st
         |ui| {
             egui::Frame::popup(ui.style()).inner_margin(4.0).show(ui, |ui| {
                 ui.set_width(WIDTH);
+                if let Some(notice) = &st.notice {
+                    let color = if notice.starts_with("Couldn't") {
+                        ui.visuals().warn_fg_color
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(notice).small().color(color)).wrap());
+                }
                 egui::ScrollArea::vertical().max_height(row_h * ROWS as f32).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let visuals = ui.visuals().clone();

@@ -443,9 +443,10 @@ fn suggestion(start: &str) -> By<'_> {
     By::new().role(Role::ListBoxOption).predicate(move |n| n.label().is_some_and(|l| l.starts_with(start)))
 }
 
-/// Completion in a query on the fixture database: `dbo.Cu` offers Customers and Tab accepts
-/// it; `c.` after `FROM dbo.Customers c` offers its columns (Esc closes the list, Ctrl+Space
-/// brings it back, Enter accepts).
+/// Completion in a query on the fixture database: `dbo.Cu` offers Customers (and, after it,
+/// ActiveCustomers) and Tab accepts Customers; `c.` after `FROM dbo.Customers c` offers its
+/// columns (Esc closes the list, Ctrl+Space brings it back, Enter accepts); stored procedures
+/// are offered after EXEC.
 #[test]
 fn live_completion_offers_tables_and_alias_columns() {
     let info = live_or_skip!();
@@ -478,7 +479,7 @@ fn live_completion_offers_tables_and_alias_columns() {
     ui.harness.get_by_role(Role::MultilineTextInput).type_text("SELECT * FROM dbo.Cu");
     ui.harness.run_ok();
     ui.wait_until("Customers to be offered", Duration::from_secs(30), |ui| ui.harness.query(suggestion("Customers table dbo")).is_some());
-    assert!(ui.harness.query(suggestion("ActiveCustomers")).is_none(), "only names matching Cu");
+    assert!(ui.harness.query(suggestion("ActiveCustomers")).is_some(), "names containing Cu are offered too, after the prefix matches");
     ui.harness.key_press(egui::Key::Tab);
     ui.harness.run_ok();
     assert_eq!(ui.editor_text(), "SELECT * FROM dbo.Customers");
@@ -509,6 +510,28 @@ fn live_completion_offers_tables_and_alias_columns() {
     ui.harness.key_press(egui::Key::Enter);
     ui.harness.run_ok();
     assert_eq!(ui.editor_text(), "SELECT c.Balance FROM dbo.Customers c");
+
+    // Stored procedures after EXEC: by part of the name, and schema-qualified as typed.
+    for (typed, expected) in [("EXEC stomer", "EXEC GetCustomer"), ("EXEC dbo.GetCu", "EXEC dbo.GetCustomer")] {
+        ui.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        ui.harness.get_by_role(Role::MultilineTextInput).type_text(typed);
+        ui.harness.run_ok();
+        let what = format!("GetCustomer to be offered for {typed}");
+        ui.wait_until(&what, Duration::from_secs(30), |ui| ui.harness.query(suggestion("GetCustomer procedure")).is_some());
+        ui.harness.key_press(egui::Key::Tab);
+        ui.harness.run_ok();
+        assert_eq!(ui.editor_text(), expected);
+    }
+
+    // Its parameters: the list opens on the `@`, and Tab inserts `@Id = `.
+    ui.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    ui.harness.get_by_role(Role::MultilineTextInput).type_text("EXEC dbo.GetCustomer @");
+    ui.harness.run_ok();
+    ui.wait_until("@Id to be offered", Duration::from_secs(30), |ui| ui.harness.query(suggestion("@Id parameter int")).is_some());
+    ui.harness.key_press(egui::Key::Tab);
+    ui.harness.run_ok();
+    assert_eq!(ui.editor_text(), "EXEC dbo.GetCustomer @Id = ");
+    assert!(ui.harness.query(By::new().role(Role::ListBoxOption)).is_none(), "nothing more to offer for the value");
 }
 
 /// Experimental value suggestions on `dbo.Places` (see `common::PLACES`): off by default, so
