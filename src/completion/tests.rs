@@ -93,8 +93,11 @@ fn clauses() {
     assert_eq!(clause("UPDATE t SET |"), Clause::Expression);
     assert_eq!(clause("SELECT * FROM a x, |"), Clause::Objects { tvf: true });
     assert_eq!(clause("SELECT * FROM a x |"), Clause::General);
-    assert_eq!(clause("|"), Clause::General);
-    assert_eq!(clause("SELECT 1;\n|"), Clause::General);
+    assert_eq!(clause("|"), Clause::Statement);
+    assert_eq!(clause("SELECT 1;\n|"), Clause::Statement);
+    assert_eq!(clause("BEGIN |"), Clause::Statement);
+    assert_eq!(clause("ALTER PROCEDURE dbo.Get|"), Clause::Procedures);
+    assert_eq!(clause("DROP PROC |"), Clause::Procedures);
 }
 
 #[test]
@@ -319,4 +322,26 @@ fn matches_anywhere_in_names() {
     assert!(n.iter().all(|w| w.to_uppercase().starts_with("IN") || !matches!(w.as_str(), "JOIN" | "BEGIN")), "{n:?}");
     assert!(!n.iter().any(|w| w == "JOIN"), "{n:?}");
     assert!(!names("SELECT ount|").iter().any(|w| w == "COUNT"));
+}
+
+#[test]
+fn procedures_are_offered() {
+    let kind_of = |s: &str, name: &str| run(s).items.into_iter().find(|i| i.name == name).map(|i| i.kind);
+    // After EXEC, by prefix, by a later word and anywhere in the name.
+    for s in ["EXEC Get|", "EXEC dbo.Get|", "EXEC Cust|", "EXEC stomer|", "execute getc|"] {
+        assert_eq!(kind_of(s, "GetCustomer"), Some(Kind::Procedure), "{s}");
+    }
+    // A bare procedure name at the start of a statement runs it.
+    for s in ["GetC|", "Customer|", "SELECT 1;\nGetC|", "BEGIN GetC|", "dbo.GetC|"] {
+        assert_eq!(kind_of(s, "GetCustomer"), Some(Kind::Procedure), "{s}");
+    }
+    assert_eq!(first("getcu|").insert, "GetCustomer");
+    // ... after the keywords it could also be.
+    assert_eq!(first("SEL|").name, "SELECT");
+    // ALTER / DROP PROCEDURE name one.
+    assert_eq!(names("ALTER PROCEDURE Get|"), ["GetCustomer"]);
+    assert_eq!(names("DROP PROC dbo.|"), ["GetCustomer"]);
+    // Not where a procedure can't go.
+    assert_eq!(kind_of("SELECT * FROM GetC|", "GetCustomer"), None);
+    assert_eq!(kind_of("SELECT GetC|", "GetCustomer"), None);
 }

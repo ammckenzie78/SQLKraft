@@ -444,8 +444,9 @@ fn suggestion(start: &str) -> By<'_> {
 }
 
 /// Completion in a query on the fixture database: `dbo.Cu` offers Customers (and, after it,
-/// ActiveCustomers) and Tab accepts Customers; `c.` after `FROM dbo.Customers c` offers its columns (Esc closes the list, Ctrl+Space
-/// brings it back, Enter accepts).
+/// ActiveCustomers) and Tab accepts Customers; `c.` after `FROM dbo.Customers c` offers its
+/// columns (Esc closes the list, Ctrl+Space brings it back, Enter accepts); stored procedures
+/// are offered after EXEC and at the start of a statement.
 #[test]
 fn live_completion_offers_tables_and_alias_columns() {
     let info = live_or_skip!();
@@ -509,6 +510,18 @@ fn live_completion_offers_tables_and_alias_columns() {
     ui.harness.key_press(egui::Key::Enter);
     ui.harness.run_ok();
     assert_eq!(ui.editor_text(), "SELECT c.Balance FROM dbo.Customers c");
+
+    // Stored procedures: by part of the name after EXEC, and as a bare statement.
+    for (typed, expected) in [("EXEC stomer", "EXEC GetCustomer"), ("GetCu", "GetCustomer")] {
+        ui.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        ui.harness.get_by_role(Role::MultilineTextInput).type_text(typed);
+        ui.harness.run_ok();
+        let what = format!("GetCustomer to be offered for {typed}");
+        ui.wait_until(&what, Duration::from_secs(30), |ui| ui.harness.query(suggestion("GetCustomer procedure")).is_some());
+        ui.harness.key_press(egui::Key::Tab);
+        ui.harness.run_ok();
+        assert_eq!(ui.editor_text(), expected);
+    }
 }
 
 impl Ui {

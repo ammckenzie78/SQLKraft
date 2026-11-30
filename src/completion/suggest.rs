@@ -75,6 +75,7 @@ impl<'m> Builder<'_, 'm> {
                 }
                 Clause::Procedures => o.kind == ObjKind::Procedure,
                 Clause::Expression => o.kind == ObjKind::ScalarFunction || schema.is_some(),
+                Clause::Statement => o.kind == ObjKind::Procedure || schema.is_some(),
                 Clause::General | Clause::Databases => schema.is_some(),
             };
             if !fits {
@@ -203,6 +204,12 @@ impl<'m> Builder<'_, 'm> {
                 self.words(1, 2);
             }
             Clause::General => self.words(1, 0),
+            Clause::Statement => {
+                self.words(2, 0);
+                if let Some(cat) = self.catalog(&current) {
+                    self.objects(cat, None, 1);
+                }
+            }
         }
     }
 }
