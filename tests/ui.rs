@@ -357,10 +357,16 @@ fn live_delete_without_where_asks_before_running() {
     let mut ui = Ui::start(Settings::default());
     ui.connect(&info);
     ui.click("📝 New Query");
-    // Deferred name resolution: the SELECT runs, then the DELETE fails on the missing table.
-    let sql = "SELECT 1 AS ran_anyway\nDELETE FROM dbo.NoSuchTable";
+    // The table doesn't exist, so the server's error is the proof that the DELETE was sent.
+    // (A run with errors shows the Messages tab, not the grid.)
+    let sql = "SELECT 1\nDELETE FROM dbo.NoSuchTable";
     ui.harness.get_by_role(Role::MultilineTextInput).set_text_value_accesskit(sql);
     ui.harness.run_ok();
+    let server_error = |ui: &Ui| {
+        ui.harness
+            .query(By::new().predicate(|n| text_of(n).is_some_and(|t| t.contains("Invalid object name"))))
+            .is_some()
+    };
 
     ui.harness.key_press(egui::Key::F5);
     ui.harness.run_ok();
@@ -368,16 +374,16 @@ fn live_delete_without_where_asks_before_running() {
     assert!(ui.has("Line 2: DELETE dbo.NoSuchTable has no WHERE clause"));
     ui.click("Cancel");
     assert!(!ui.has("⚠ Change every row?"));
-    for _ in 0..10 {
+    for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(50));
         ui.harness.step();
     }
-    assert!(ui.harness.query_by_label("ran_anyway").is_none(), "Cancel must not run the query");
+    assert!(!server_error(&ui), "Cancel must not run the query");
 
     ui.harness.key_press(egui::Key::F5);
     ui.harness.run_ok();
     ui.click("Execute Anyway");
-    ui.wait_until("the result grid", Duration::from_secs(30), |ui| ui.harness.query_by_label("ran_anyway").is_some());
+    ui.wait_until("the server's error for the DELETE", Duration::from_secs(30), server_error);
 }
 
 /// Columns size themselves to their data (within limits), and a new run in the same tab
