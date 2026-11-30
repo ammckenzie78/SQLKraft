@@ -522,6 +522,16 @@ fn live_completion_offers_tables_and_alias_columns() {
         ui.harness.run_ok();
         assert_eq!(ui.editor_text(), expected);
     }
+
+    // Its parameters: the list opens on the `@`, and Tab inserts `@Id = `.
+    ui.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    ui.harness.get_by_role(Role::MultilineTextInput).type_text("EXEC dbo.GetCustomer @");
+    ui.harness.run_ok();
+    ui.wait_until("@Id to be offered", Duration::from_secs(30), |ui| ui.harness.query(suggestion("@Id parameter int")).is_some());
+    ui.harness.key_press(egui::Key::Tab);
+    ui.harness.run_ok();
+    assert_eq!(ui.editor_text(), "EXEC dbo.GetCustomer @Id = ");
+    assert!(ui.harness.query(By::new().role(Role::ListBoxOption)).is_none(), "nothing more to offer for the value");
 }
 
 impl Ui {

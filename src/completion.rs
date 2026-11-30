@@ -6,8 +6,8 @@ mod catalog;
 mod context;
 mod suggest;
 
-pub use catalog::{Catalog, Column, DbObject, ObjKind, has_ddl};
-pub use context::{Clause, Context, TableRef, context, unquote};
+pub use catalog::{Catalog, Column, DbObject, ObjKind, Param, has_ddl};
+pub use context::{Clause, Context, ProcCall, TableRef, context, unquote};
 pub use suggest::{MAX_ITEMS, Metadata, Suggestions, suggest};
 
 use crate::sql::{KEYWORDS, quote_ident};
@@ -23,6 +23,8 @@ pub enum Kind {
     Procedure,
     Schema,
     Database,
+    /// A stored procedure's parameter, in an EXEC's arguments.
+    Parameter,
 }
 
 impl Kind {
@@ -36,6 +38,7 @@ impl Kind {
             Kind::Procedure => "procedure",
             Kind::Schema => "schema",
             Kind::Database => "database",
+            Kind::Parameter => "parameter",
         }
     }
 }

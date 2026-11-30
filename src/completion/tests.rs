@@ -29,6 +29,13 @@ fn shop() -> Catalog {
             &["sales", "Order Lines", "Line]No", "int", "4", "10", "0", "0"],
             &["sales", "Order Lines", "Qty", "smallint", "2", "5", "0", "0"],
         ]),
+        rows(&[
+            &["dbo", "GetCustomer", "@Id", "int", "4", "10", "0", "0"],
+            &["wra", "LoadOrders", "@From", "date", "3", "10", "0", "0"],
+            &["wra", "LoadOrders", "@To", "date", "3", "10", "0", "0"],
+            &["wra", "LoadOrders", "@Region", "nvarchar", "100", "0", "0", "0"],
+            &["wra", "LoadOrders", "@Loaded", "int", "4", "10", "0", "1"],
+        ]),
     )
 }
 
@@ -37,6 +44,7 @@ fn archive() -> Catalog {
         rows(&[&["dbo"], &["old"]]),
         rows(&[&["old", "Invoices", "U"]]),
         rows(&[&["old", "Invoices", "InvoiceNo", "int", "4", "10", "0", "0"]]),
+        vec![],
     )
 }
 
@@ -350,3 +358,71 @@ fn procedures_are_offered() {
     assert_eq!(kind_of("SELECT * FROM GetC|", "GetCustomer"), None);
     assert_eq!(kind_of("SELECT GetC|", "GetCustomer"), None);
 }
+
+#[test]
+fn exec_argument_positions() {
+    let call = |s: &str| ctx(s).and_then(|c| (c.clause == Clause::Parameters).then(|| c.call.unwrap()));
+    let parts = |s: &str| call(s).map(|c| c.parts);
+    // Right after the procedure's name, and after a comma.
+    assert_eq!(parts("EXEC dbo.GetCustomer |"), Some(vec!["dbo".into(), "GetCustomer".into()]));
+    assert_eq!(parts("exec GetCustomer @|"), Some(vec!["GetCustomer".into()]));
+    assert_eq!(parts("EXECUTE wra.LoadOrders @From = '2026-01-01', |"), Some(vec!["wra".into(), "LoadOrders".into()]));
+    assert_eq!(parts("EXEC wra.LoadOrders '2026-01-01', @T|"), Some(vec!["wra".into(), "LoadOrders".into()]));
+    assert_eq!(parts("EXEC @rc = [wra].[LoadOrders] @|"), Some(vec!["wra".into(), "LoadOrders".into()]));
+    assert_eq!(parts("EXEC Shop..GetCustomer @|"), Some(vec!["Shop".into(), "".into(), "GetCustomer".into()]));
+    assert_eq!(parts("SELECT 1;\nEXEC dbo.GetCustomer @|"), Some(vec!["dbo".into(), "GetCustomer".into()]));
+    // The named ones already given.
+    assert_eq!(call("EXEC wra.LoadOrders @From = 1, @to = 2, @|").unwrap().named, ["@from", "@to"]);
+
+    // Not where an argument's value goes, not on the name itself, not outside EXEC.
+    for s in [
+        "EXEC dbo.GetCustomer|",
+        "EXEC dbo.GetCustomer @Id = |",
+        "EXEC dbo.GetCustomer @Id = @x|",
+        "EXEC dbo.GetCustomer @Id = 1 |",
+        "EXEC dbo.GetCustomer x|",
+        "EXEC (@sql)|",
+        "EXEC |",
+        "SELECT @|",
+        "DECLARE @x|",
+    ] {
+        assert_eq!(parts(s), None, "{s}");
+    }
+    // A variable anywhere else still offers nothing at all.
+    assert!(ctx("SELECT @x|").is_none());
+    assert!(ctx("EXEC dbo.GetCustomer @Id = @x|").is_none());
+}
+
+#[test]
+fn exec_parameters_are_offered() {
+    let items = |s: &str| run(s).items;
+    // In order, with their types; OUTPUT marked; inserted as `@name = `.
+    let all = items("EXEC wra.LoadOrders |");
+    let shown: Vec<(&str, &str, &str)> =
+        all.iter().map(|i| (i.name.as_str(), i.detail.as_str(), i.insert.as_str())).collect();
+    assert_eq!(
+        shown,
+        [
+            ("@From", "date", "@From = "),
+            ("@To", "date", "@To = "),
+            ("@Region", "nvarchar(50)", "@Region = "),
+            ("@Loaded", "int OUTPUT", "@Loaded = "),
+        ]
+    );
+    assert!(all.iter().all(|i| i.kind == Kind::Parameter));
+    // Typed `@` and part of the name; matching anywhere in it too.
+    assert_eq!(names("EXEC wra.LoadOrders @|"), ["@From", "@To", "@Region", "@Loaded"]);
+    assert_eq!(names("EXEC wra.LoadOrders @r|"), ["@Region"]);
+    assert_eq!(names("EXEC wra.LoadOrders @gion|"), ["@Region"]);
+    // Ones already given are left out, case-insensitively; positional values don't count.
+    assert_eq!(names("EXEC wra.LoadOrders @from = '2026-01-01', @|"), ["@To", "@Region", "@Loaded"]);
+    assert_eq!(names("EXEC wra.LoadOrders '2026-01-01', @|"), ["@From", "@To", "@Region", "@Loaded"]);
+    // dbo is the default schema; a return-code variable and brackets are fine.
+    assert_eq!(names("EXEC GetCustomer @|"), ["@Id"]);
+    assert_eq!(names("EXEC @rc = [wra].[LoadOrders] @T|"), ["@To"]);
+    // Nothing for an unknown procedure, a table, or once every parameter is given.
+    assert!(names("EXEC dbo.Nope @|").is_empty());
+    assert!(names("EXEC dbo.Customers @|").is_empty());
+    assert!(names("EXEC dbo.GetCustomer @Id = 1, @|").is_empty());
+}
+

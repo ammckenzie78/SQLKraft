@@ -16,8 +16,8 @@ fn catalog_loads_the_fixture_from_another_database() {
     assert_ne!(current, f.db, "the session must not be in the fixture database");
     eprintln!("session database: {current}");
 
-    let [schemas, objects, columns] = Catalog::queries(&f.db).map(|q| f.fetch(&q));
-    let cat = Catalog::from_rows(schemas, objects, columns);
+    let [schemas, objects, columns, params] = Catalog::queries(&f.db).map(|q| f.fetch(&q));
+    let cat = Catalog::from_rows(schemas, objects, columns, params);
 
     assert!(cat.has_schema("dbo") && cat.has_schema("sales"), "{:?}", cat.schemas);
     let kind = |schema: &str, name: &str| cat.find(Some(schema), name).map(|o| o.kind);
@@ -67,6 +67,12 @@ fn catalog_loads_the_fixture_from_another_database() {
         let found = items.iter().find(|i| i.name == "GetCustomer");
         assert_eq!(found.map(|i| i.kind), Some(Kind::Procedure), "{s}: {items:?}");
     }
+    // Procedure parameters, from sys.parameters.
+    let p: Vec<(String, String)> = cat.params("dbo", "GetCustomer").iter().map(|p| (p.name.clone(), p.type_name.clone())).collect();
+    assert_eq!(p, [("@Id".to_string(), "int".to_string())]);
+    assert!(cat.params("sales", "Odd]Name Proc").is_empty());
+    let items = offer("EXEC dbo.GetCustomer @");
+    assert_eq!(items.iter().map(|i| (i.insert.as_str(), i.kind)).collect::<Vec<_>>(), [("@Id = ", Kind::Parameter)]);
     let items = offer("EXEC sales.");
     assert_eq!(items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["[Odd]]Name Proc]"]);
 }
