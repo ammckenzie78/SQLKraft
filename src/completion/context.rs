@@ -13,8 +13,6 @@ pub enum Clause {
     Objects { tvf: bool },
     /// After EXEC / EXECUTE, and PROC / PROCEDURE (`ALTER PROCEDURE |`).
     Procedures,
-    /// The start of a statement: keywords, then procedures (a bare procedure name runs it).
-    Statement,
     /// After USE.
     Databases,
     /// In a SELECT list, WHERE, ON, GROUP BY, ORDER BY, SET, ...: columns first.
@@ -260,10 +258,7 @@ fn table_refs(sig: &[T]) -> Vec<(usize, TableRef)> {
 
 /// What kind of thing goes after `before` (the statement's tokens up to the word).
 fn clause(before: &[T]) -> Clause {
-    let Some(prev) = before.last() else { return Clause::Statement };
-    if prev.op(";") || prev.kw("BEGIN") {
-        return Clause::Statement;
-    }
+    let Some(prev) = before.last() else { return Clause::General };
     if prev.kw_in(&["FROM", "JOIN"]) || prev.ident("APPLY") {
         return Clause::Objects { tvf: true };
     }

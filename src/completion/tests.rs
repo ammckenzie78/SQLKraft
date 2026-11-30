@@ -8,7 +8,7 @@ fn rows(r: &[&[&str]]) -> Vec<Vec<Cell>> {
 /// Like the test fixture: dbo.Customers, sales.[Order Lines], a view, procs and functions.
 fn shop() -> Catalog {
     Catalog::from_rows(
-        rows(&[&["dbo"], &["sales"]]),
+        rows(&[&["dbo"], &["sales"], &["wra"]]),
         rows(&[
             &["dbo", "ActiveCustomers", "V"],
             &["dbo", "Customers", "U"],
@@ -17,6 +17,7 @@ fn shop() -> Catalog {
             &["dbo", "Twice", "FN"],
             &["sales", "LinesFor", "IF"],
             &["sales", "Order Lines", "U"],
+            &["wra", "LoadOrders", "P"],
         ]),
         rows(&[
             &["dbo", "Customers", "Id", "int", "4", "10", "0", "0"],
@@ -93,9 +94,9 @@ fn clauses() {
     assert_eq!(clause("UPDATE t SET |"), Clause::Expression);
     assert_eq!(clause("SELECT * FROM a x, |"), Clause::Objects { tvf: true });
     assert_eq!(clause("SELECT * FROM a x |"), Clause::General);
-    assert_eq!(clause("|"), Clause::Statement);
-    assert_eq!(clause("SELECT 1;\n|"), Clause::Statement);
-    assert_eq!(clause("BEGIN |"), Clause::Statement);
+    assert_eq!(clause("|"), Clause::General);
+    assert_eq!(clause("SELECT 1;\n|"), Clause::General);
+    assert_eq!(clause("BEGIN |"), Clause::General);
     assert_eq!(clause("ALTER PROCEDURE dbo.Get|"), Clause::Procedures);
     assert_eq!(clause("DROP PROC |"), Clause::Procedures);
 }
@@ -331,17 +332,21 @@ fn procedures_are_offered() {
     for s in ["EXEC Get|", "EXEC dbo.Get|", "EXEC Cust|", "EXEC stomer|", "execute getc|"] {
         assert_eq!(kind_of(s, "GetCustomer"), Some(Kind::Procedure), "{s}");
     }
-    // A bare procedure name at the start of a statement runs it.
-    for s in ["GetC|", "Customer|", "SELECT 1;\nGetC|", "BEGIN GetC|", "dbo.GetC|"] {
-        assert_eq!(kind_of(s, "GetCustomer"), Some(Kind::Procedure), "{s}");
-    }
-    assert_eq!(first("getcu|").insert, "GetCustomer");
-    // ... after the keywords it could also be.
-    assert_eq!(first("SEL|").name, "SELECT");
+    // Schema-qualified after EXEC, in a schema other than dbo, as the list opens on the dot and
+    // as more of the name is typed.
+    assert_eq!(names("EXEC wra.|"), ["LoadOrders"]);
+    assert_eq!(names("EXEC wra.lo|"), ["LoadOrders"]);
+    assert_eq!(names("EXEC wra.ord|"), ["LoadOrders"]);
+    assert_eq!(first("EXEC wra.Lo|").insert, "LoadOrders", "the schema is already typed");
+    assert_eq!(first("EXEC LoadO|").insert, "wra.LoadOrders", "unqualified, the schema is added");
     // ALTER / DROP PROCEDURE name one.
     assert_eq!(names("ALTER PROCEDURE Get|"), ["GetCustomer"]);
     assert_eq!(names("DROP PROC dbo.|"), ["GetCustomer"]);
-    // Not where a procedure can't go.
+    // Not without EXEC (a bare name would run it, but offering procedures there is noise), and
+    // not where a procedure can't go.
+    for s in ["GetC|", "SELECT 1;\nGetC|", "BEGIN GetC|"] {
+        assert_eq!(kind_of(s, "GetCustomer"), None, "{s}");
+    }
     assert_eq!(kind_of("SELECT * FROM GetC|", "GetCustomer"), None);
     assert_eq!(kind_of("SELECT GetC|", "GetCustomer"), None);
 }
