@@ -11,7 +11,7 @@ pub enum Clause {
     /// After FROM / JOIN / UPDATE / INTO / TABLE: tables and views, and table-valued functions
     /// when `tvf` (FROM, JOIN, APPLY).
     Objects { tvf: bool },
-    /// After EXEC / EXECUTE.
+    /// After EXEC / EXECUTE, and PROC / PROCEDURE (`ALTER PROCEDURE |`).
     Procedures,
     /// After USE.
     Databases,
@@ -265,7 +265,7 @@ fn clause(before: &[T]) -> Clause {
     if prev.kw_in(&["UPDATE", "INTO", "TABLE", "MERGE", "DELETE"]) {
         return Clause::Objects { tvf: false };
     }
-    if prev.kw_in(&["EXEC", "EXECUTE"]) {
+    if prev.kw_in(&["EXEC", "EXECUTE", "PROC", "PROCEDURE"]) {
         return Clause::Procedures;
     }
     if prev.kw("USE") {

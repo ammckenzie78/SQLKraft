@@ -61,6 +61,12 @@ fn catalog_loads_the_fixture_from_another_database() {
     assert_eq!((items[0].insert.as_str(), items[0].kind), ("[Order Lines]", Kind::Table));
     let items = offer("SELECT * FROM sales.[Order Lines] AS l WHERE l.L");
     assert_eq!(items[0].insert, "[Line]]No]");
+    // Procedures after EXEC: by prefix, by any part of the name, and schema-qualified.
+    for s in ["EXEC GetC", "EXEC stomer", "EXEC dbo.Get", "EXEC dbo.stom"] {
+        let items = offer(s);
+        let found = items.iter().find(|i| i.name == "GetCustomer");
+        assert_eq!(found.map(|i| i.kind), Some(Kind::Procedure), "{s}: {items:?}");
+    }
     let items = offer("EXEC sales.");
     assert_eq!(items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["[Odd]]Name Proc]"]);
 }

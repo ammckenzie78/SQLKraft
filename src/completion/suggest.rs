@@ -218,7 +218,13 @@ pub fn suggest(ctx: &Context, meta: &Metadata) -> Suggestions {
     let mut scored: Vec<(u8, u8, String, Item)> = b
         .out
         .into_iter()
-        .filter_map(|(prio, item)| score(&ctx.prefix, &item.name).map(|s| (s, prio, item.name.to_lowercase(), item)))
+        .filter_map(|(prio, item)| {
+            let s = score(&ctx.prefix, &item.name)?;
+            // Keywords and built-ins only match from the start of a word; matching anywhere is
+            // for the user's own objects and columns (`in` shouldn't offer JOIN and BEGIN).
+            let builtin = item.detail == "built-in" || item.kind == Kind::Keyword;
+            (s <= 2 || !builtin).then(|| (s, prio, item.name.to_lowercase(), item))
+        })
         .collect();
     scored.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
     let mut seen = std::collections::HashSet::new();

@@ -8,7 +8,7 @@ fn rows(r: &[&[&str]]) -> Vec<Vec<Cell>> {
 /// Like the test fixture: dbo.Customers, sales.[Order Lines], a view, procs and functions.
 fn shop() -> Catalog {
     Catalog::from_rows(
-        rows(&[&["dbo"], &["sales"]]),
+        rows(&[&["dbo"], &["sales"], &["wra"]]),
         rows(&[
             &["dbo", "ActiveCustomers", "V"],
             &["dbo", "Customers", "U"],
@@ -17,6 +17,7 @@ fn shop() -> Catalog {
             &["dbo", "Twice", "FN"],
             &["sales", "LinesFor", "IF"],
             &["sales", "Order Lines", "U"],
+            &["wra", "LoadOrders", "P"],
         ]),
         rows(&[
             &["dbo", "Customers", "Id", "int", "4", "10", "0", "0"],
@@ -95,6 +96,9 @@ fn clauses() {
     assert_eq!(clause("SELECT * FROM a x |"), Clause::General);
     assert_eq!(clause("|"), Clause::General);
     assert_eq!(clause("SELECT 1;\n|"), Clause::General);
+    assert_eq!(clause("BEGIN |"), Clause::General);
+    assert_eq!(clause("ALTER PROCEDURE dbo.Get|"), Clause::Procedures);
+    assert_eq!(clause("DROP PROC |"), Clause::Procedures);
 }
 
 #[test]
@@ -245,7 +249,11 @@ fn ranking() {
     assert_eq!(score("od", "order_date"), Some(2));
     assert_eq!(score("ord_da", "order_date"), Some(2));
     assert_eq!(score("ol", "Order Lines"), Some(2));
-    assert_eq!(score("id", "CustomerId"), None, "the first segment must match");
+    assert_eq!(score("id", "CustomerId"), Some(3), "a later word");
+    assert_eq!(score("lines", "order_lines"), Some(3));
+    assert_eq!(score("date", "order_date"), Some(3));
+    assert_eq!(score("tome", "CustomerId"), Some(4), "anywhere");
+    assert_eq!(score("RDER_D", "order_date"), Some(4));
     assert_eq!(score("xyz", "CustomerId"), None);
     assert_eq!(segments("XMLParser2"), ["XML", "Parser", "2"]);
     assert_eq!(segments("order_lines"), ["order", "lines"]);
@@ -295,4 +303,50 @@ fn catalog_queries_name_the_database() {
     assert_eq!(c.find(None, "customers").map(|o| o.schema.as_str()), Some("dbo"));
     assert_eq!(c.find(Some("SALES"), "order lines").map(|o| o.kind), Some(ObjKind::Table));
     assert_eq!(c.columns("DBO", "customers")[1], Column { name: "Name".into(), type_name: "nvarchar(100), not null".into() });
+}
+
+#[test]
+fn matches_anywhere_in_names() {
+    // Columns: prefix matches first, then later words, then anywhere.
+    assert_eq!(names("SELECT o.id| FROM dbo.Orders o"), ["CustomerId", "OrderId"]);
+    assert_eq!(names("SELECT o.ord| FROM dbo.Orders o")[..2], ["order_date", "OrderId"]);
+    assert_eq!(score("i", "CustomerId"), None, "one letter only matches from the start");
+    assert_eq!(names("SELECT o.tome| FROM dbo.Orders o"), ["CustomerId"]);
+    assert_eq!(names("SELECT * FROM dbo.Customers c WHERE c.mai|"), ["Email"]);
+    // Objects: `stomer` finds Customers, ActiveCustomers and GetCustomer.
+    let n = names("SELECT * FROM stomer|");
+    assert!(["Customers", "ActiveCustomers"].iter().all(|t| n.contains(&t.to_string())), "{n:?}");
+    assert_eq!(names("EXEC stomer|"), ["GetCustomer"]);
+    assert_eq!(names("SELECT * FROM lines|")[..2], ["LinesFor", "Order Lines"], "prefix before a later word");
+    // Keywords and built-in functions still match only from the start of a word.
+    let n = names("SELECT * FROM dbo.Orders o in|");
+    assert!(n.iter().all(|w| w.to_uppercase().starts_with("IN") || !matches!(w.as_str(), "JOIN" | "BEGIN")), "{n:?}");
+    assert!(!n.iter().any(|w| w == "JOIN"), "{n:?}");
+    assert!(!names("SELECT ount|").iter().any(|w| w == "COUNT"));
+}
+
+#[test]
+fn procedures_are_offered() {
+    let kind_of = |s: &str, name: &str| run(s).items.into_iter().find(|i| i.name == name).map(|i| i.kind);
+    // After EXEC, by prefix, by a later word and anywhere in the name.
+    for s in ["EXEC Get|", "EXEC dbo.Get|", "EXEC Cust|", "EXEC stomer|", "execute getc|"] {
+        assert_eq!(kind_of(s, "GetCustomer"), Some(Kind::Procedure), "{s}");
+    }
+    // Schema-qualified after EXEC, in a schema other than dbo, as the list opens on the dot and
+    // as more of the name is typed.
+    assert_eq!(names("EXEC wra.|"), ["LoadOrders"]);
+    assert_eq!(names("EXEC wra.lo|"), ["LoadOrders"]);
+    assert_eq!(names("EXEC wra.ord|"), ["LoadOrders"]);
+    assert_eq!(first("EXEC wra.Lo|").insert, "LoadOrders", "the schema is already typed");
+    assert_eq!(first("EXEC LoadO|").insert, "wra.LoadOrders", "unqualified, the schema is added");
+    // ALTER / DROP PROCEDURE name one.
+    assert_eq!(names("ALTER PROCEDURE Get|"), ["GetCustomer"]);
+    assert_eq!(names("DROP PROC dbo.|"), ["GetCustomer"]);
+    // Not without EXEC (a bare name would run it, but offering procedures there is noise), and
+    // not where a procedure can't go.
+    for s in ["GetC|", "SELECT 1;\nGetC|", "BEGIN GetC|"] {
+        assert_eq!(kind_of(s, "GetCustomer"), None, "{s}");
+    }
+    assert_eq!(kind_of("SELECT * FROM GetC|", "GetCustomer"), None);
+    assert_eq!(kind_of("SELECT GetC|", "GetCustomer"), None);
 }
