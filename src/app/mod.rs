@@ -120,6 +120,9 @@ pub struct SqlKraftApp {
     /// Schema metadata for completion, per (connection, database).
     meta: completion_popup::MetaCache,
     selection: Option<Selection>,
+    /// The Object Explorer was clicked more recently than the query area, so New Query takes
+    /// its context from the selected node (like SSMS).
+    explorer_focused: bool,
     props: Option<PropsView>,
     designers: Vec<designer_view::TableDesigner>,
 }
@@ -160,6 +163,7 @@ impl SqlKraftApp {
             restore: None,
             meta: Default::default(),
             selection: None,
+            explorer_focused: false,
             props: None,
             designers: Vec::new(),
         };
@@ -184,6 +188,8 @@ impl SqlKraftApp {
         let tab = QueryTab::new(id, format!("SQLQuery{}.sql", self.query_counter), text);
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        // The new tab takes the focus, so the next New Query follows it.
+        self.explorer_focused = false;
         self.active
     }
 
@@ -206,14 +212,32 @@ impl SqlKraftApp {
         }
     }
 
-    /// The connection a new query should use: the active tab's, else the first server's.
+    /// The connection a new query should use: the Object Explorer's selected node when the
+    /// explorer was used last (its database, if it is in one), else the active tab's, else the
+    /// first connected server's.
     fn default_connection(&self) -> Option<ConnectionInfo> {
+        if let Some(info) = self.explorer_connection() {
+            return Some(info);
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             if let Some(s) = &tab.session {
                 return Some(s.info.with_database(&tab.current_db));
             }
         }
         self.servers.iter().find(|s| s.state == ConnState::Connected).map(|s| s.info.clone())
+    }
+
+    /// The connection for the selected explorer node, while the explorer has the focus.
+    fn explorer_connection(&self) -> Option<ConnectionInfo> {
+        if !self.explorer_focused {
+            return None;
+        }
+        let sel = self.selection.as_ref()?;
+        let server = self.servers.get(sel.server).filter(|s| s.state == ConnState::Connected)?;
+        Some(match sel.kind.database() {
+            Some(db) => server.info.with_database(db),
+            None => server.info.clone(),
+        })
     }
 
     fn tab_index(&self, id: u64) -> Option<usize> {
@@ -372,6 +396,7 @@ impl SqlKraftApp {
             }
             Action::Select { server, node, kind, name, show } => {
                 self.selection = Some(Selection { server, node, kind, name });
+                self.explorer_focused = true;
                 if show && !self.settings.show_properties {
                     self.toggle_properties();
                 }
@@ -560,7 +585,11 @@ impl eframe::App for SqlKraftApp {
         if self.settings.show_properties {
             egui::Panel::right("properties").resizable(true).default_size(300.0).show(ui, |ui| self.properties_pane(ui));
         }
-        egui::CentralPanel::default_margins().show(ui, |ui| self.query_area(ui));
+        let query_area = egui::CentralPanel::default_margins().show(ui, |ui| self.query_area(ui)).response.rect;
+        // A click in the query area hands New Query's context back to the active tab.
+        if ctx.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| query_area.contains(p))) {
+            self.explorer_focused = false;
+        }
 
         self.connect_dialog(&ctx);
         self.prompts(&ctx);
