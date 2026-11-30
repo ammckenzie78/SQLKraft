@@ -4,6 +4,7 @@ pub mod app;
 pub mod backup;
 pub mod capture;
 pub mod completion;
+pub mod crash;
 pub mod db;
 pub mod designer;
 pub mod explorer;
