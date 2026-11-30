@@ -47,6 +47,10 @@ desktop app, a single binary with no .NET or ODBC, and it runs on Linux, Windows
 - T-SQL syntax highlighting and line numbers.
 - **F5 / Ctrl+E** executes the selection, or the whole script when nothing is selected.
 - `GO` and `GO n` batch separators work. `GO` inside strings or comments is ignored.
+- A `DELETE` or `UPDATE` with no `WHERE` clause, or a `TRUNCATE TABLE`, asks before it runs and
+  lists the statements with their line numbers. `TOP (n)`, temp tables (`#t`) and table
+  variables (`@t`) don't ask. Turn the check off under Query → *Confirm DELETE/UPDATE without
+  WHERE*.
 - Several result sets per execution, each in its own virtualised grid that handles millions of rows.
 - A **Messages** tab shows `PRINT` output, `(n rows affected)`, and errors in SSMS format, with line numbers that match the editor.
 - **Cancel** (Alt+Break or Ctrl+Shift+C) stops the query on the server and keeps the connection usable.
@@ -254,6 +258,9 @@ Safety:
   or server state are refused, and everything runs in a transaction that is rolled back. To
   let Claude change data on one server, right-click it in Object Explorer and choose **Allow
   Claude to modify data**. That setting lasts until you close SQLKraft.
+- Even with writes allowed, a `DELETE` / `UPDATE` without `WHERE` or a `TRUNCATE TABLE` is
+  refused. Claude is told to add a `WHERE` clause or hand you the script with
+  `open_query_tab`.
 - Results are capped (200 rows by default, 10,000 at most) and long values are cut.
 - Credentials never pass through MCP; tools refer to connections by name.
 

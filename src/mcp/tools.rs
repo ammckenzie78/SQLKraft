@@ -465,6 +465,9 @@ fn run_query(b: &mut dyn Backend, args: &Value) -> anyhow::Result<String> {
         }
         guard::read_only_batches(sql)
     } else {
+        if let Some(why) = guard::check_unfiltered_writes(sql) {
+            bail!(why);
+        }
         split_batches(sql, 0)
     };
     let result = b.execute(conn, opt(args, "database"), batches, max_rows);

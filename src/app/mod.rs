@@ -477,6 +477,13 @@ impl SqlKraftApp {
                 if ui.add_enabled(has_tab, egui::Button::new("Change Connection…")).clicked() {
                     self.change_connection(self.active);
                 }
+                if ui
+                    .checkbox(&mut self.settings.confirm_unfiltered_writes, "Confirm DELETE/UPDATE without WHERE")
+                    .on_hover_text("Ask before running DELETE or UPDATE with no WHERE clause, or TRUNCATE TABLE")
+                    .changed()
+                {
+                    self.settings.save();
+                }
                 ui.separator();
                 if ui.add_enabled(has_tab, egui::Button::new(keys("Show/Hide Results Pane\tCtrl+R"))).clicked() {
                     if let Some(t) = self.tabs.get_mut(self.active) {

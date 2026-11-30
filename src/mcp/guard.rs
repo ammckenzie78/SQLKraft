@@ -43,6 +43,21 @@ pub fn check_read_only(sql: &str) -> Option<String> {
     None
 }
 
+/// Why a query on a connection that allows writes was refused: it has a `DELETE` / `UPDATE`
+/// without `WHERE`, or a `TRUNCATE TABLE`. The query window asks the user about these; Claude
+/// can't be asked, so it hands them to the user instead.
+pub fn check_unfiltered_writes(sql: &str) -> Option<String> {
+    let found = crate::safety::unfiltered_writes(sql, 0);
+    let list = found.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n");
+    (!found.is_empty()).then(|| {
+        format!(
+            "Refused: this changes every row of a table.\n{list}\n\
+             Add a WHERE clause that limits the rows, or give the script to the user with \
+             open_query_tab so they can review and run it themselves."
+        )
+    })
+}
+
 /// Wraps the query's batches in a transaction that is always rolled back.
 pub fn read_only_batches(sql: &str) -> Vec<Batch> {
     let mut batches = vec![Batch { text: "SET XACT_ABORT OFF; BEGIN TRANSACTION;".into(), start_line: 0, repeat: 1 }];
@@ -87,6 +102,16 @@ mod tests {
             let why = check_read_only(q).unwrap_or_else(|| panic!("allowed: {q}"));
             assert!(why.contains(&format!("`{word}`")), "{q}: {why}");
         }
+    }
+
+    #[test]
+    fn refuses_unfiltered_writes_even_when_writes_are_allowed() {
+        let why = check_unfiltered_writes("UPDATE dbo.Orders SET Status = 1\nDELETE dbo.Lines").expect("refused");
+        assert!(why.contains("Line 1: UPDATE dbo.Orders has no WHERE clause"), "{why}");
+        assert!(why.contains("Line 2: DELETE dbo.Lines"), "{why}");
+        assert!(why.contains("open_query_tab"), "{why}");
+        assert_eq!(check_unfiltered_writes("UPDATE dbo.Orders SET Status = 1 WHERE Id = 7"), None);
+        assert_eq!(check_unfiltered_writes("INSERT dbo.Orders (Id) VALUES (1)"), None);
     }
 
     #[test]

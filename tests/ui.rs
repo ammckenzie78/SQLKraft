@@ -350,6 +350,42 @@ fn live_wide_results_scroll_horizontally() {
     assert!(x <= 1400.0, "could not scroll to the last column: its right edge is at x = {x}");
 }
 
+/// F5 on a DELETE without WHERE asks first: Cancel runs nothing, Execute Anyway runs it.
+#[test]
+fn live_delete_without_where_asks_before_running() {
+    let info = live_or_skip!();
+    let mut ui = Ui::start(Settings::default());
+    ui.connect(&info);
+    ui.click("📝 New Query");
+    // The table doesn't exist, so the server's error is the proof that the DELETE was sent.
+    // (A run with errors shows the Messages tab, not the grid.)
+    let sql = "SELECT 1\nDELETE FROM dbo.NoSuchTable";
+    ui.harness.get_by_role(Role::MultilineTextInput).set_text_value_accesskit(sql);
+    ui.harness.run_ok();
+    let server_error = |ui: &Ui| {
+        ui.harness
+            .query(By::new().predicate(|n| text_of(n).is_some_and(|t| t.contains("Invalid object name"))))
+            .is_some()
+    };
+
+    ui.harness.key_press(egui::Key::F5);
+    ui.harness.run_ok();
+    assert!(ui.has("⚠ Change every row?"));
+    assert!(ui.has("Line 2: DELETE dbo.NoSuchTable has no WHERE clause"));
+    ui.click("Cancel");
+    assert!(!ui.has("⚠ Change every row?"));
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(50));
+        ui.harness.step();
+    }
+    assert!(!server_error(&ui), "Cancel must not run the query");
+
+    ui.harness.key_press(egui::Key::F5);
+    ui.harness.run_ok();
+    ui.click("Execute Anyway");
+    ui.wait_until("the server's error for the DELETE", Duration::from_secs(30), server_error);
+}
+
 /// Columns size themselves to their data (within limits), and a new run in the same tab
 /// re-sizes them instead of keeping the previous result set's widths.
 #[test]
