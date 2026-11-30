@@ -1,6 +1,6 @@
 //! What to offer in a [`Context`], best first, and what to insert.
 
-use super::{Catalog, Clause, Context, Item, Kind, ObjKind, TableRef, needs_quoting, quote_unless_plain, score};
+use super::{Catalog, Clause, Context, Item, Kind, ObjKind, ProcCall, TableRef, needs_quoting, quote_unless_plain, score};
 use crate::sql::{FUNCTIONS, KEYWORDS, quote_ident};
 
 /// What [`suggest`] knows about the connection.
@@ -75,7 +75,7 @@ impl<'m> Builder<'_, 'm> {
                 }
                 Clause::Procedures => o.kind == ObjKind::Procedure,
                 Clause::Expression => o.kind == ObjKind::ScalarFunction || schema.is_some(),
-                Clause::General | Clause::Databases => schema.is_some(),
+                Clause::General | Clause::Databases | Clause::Parameters => schema.is_some(),
             };
             if !fits {
                 continue;
@@ -96,6 +96,22 @@ impl<'m> Builder<'_, 'm> {
                 self.quote(&o.name)
             };
             self.push(prio, kind, &o.name, detail, insert);
+        }
+    }
+
+    /// The parameters of the procedure `call` runs that aren't given yet, in order, inserted as
+    /// `@name = `.
+    fn params(&mut self, call: &ProcCall) {
+        let r = TableRef { parts: call.parts.clone(), alias: None };
+        let db = r.database().unwrap_or(self.meta.current_db).to_string();
+        let Some(cat) = self.catalog(&db) else { return };
+        let Some(proc) = cat.find(r.schema(), r.name()).filter(|o| o.kind == ObjKind::Procedure) else { return };
+        for (i, p) in cat.params(&proc.schema, &proc.name).iter().enumerate() {
+            if call.named.contains(&p.name.to_lowercase()) {
+                continue;
+            }
+            let detail = if p.output { format!("{} OUTPUT", p.type_name) } else { p.type_name.clone() };
+            self.push(i.min(255) as u8, Kind::Parameter, &p.name, detail, format!("{} = ", p.name));
         }
     }
 
@@ -203,6 +219,11 @@ impl<'m> Builder<'_, 'm> {
                 self.words(1, 2);
             }
             Clause::General => self.words(1, 0),
+            Clause::Parameters => {
+                if let Some(call) = &self.ctx.call {
+                    self.params(call);
+                }
+            }
         }
     }
 }
@@ -219,7 +240,12 @@ pub fn suggest(ctx: &Context, meta: &Metadata) -> Suggestions {
         .out
         .into_iter()
         .filter_map(|(prio, item)| {
-            let s = score(&ctx.prefix, &item.name)?;
+            // A parameter's `@` doesn't count: `@gion` finds `@Region`.
+            let s = if ctx.clause == Clause::Parameters {
+                score(ctx.prefix.trim_start_matches('@'), item.name.trim_start_matches('@'))?
+            } else {
+                score(&ctx.prefix, &item.name)?
+            };
             // Keywords and built-ins only match from the start of a word; matching anywhere is
             // for the user's own objects and columns (`in` shouldn't offer JOIN and BEGIN).
             let builtin = item.detail == "built-in" || item.kind == Kind::Keyword;

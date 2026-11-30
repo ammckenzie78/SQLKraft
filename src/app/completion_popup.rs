@@ -17,7 +17,7 @@ use tokio::sync::oneshot::{self, error::TryRecvError};
 
 use super::query_tab::QueryTab;
 use super::{ConnState, SqlKraftApp, keys};
-use crate::completion::{self, Catalog, Item, Kind, Metadata};
+use crate::completion::{self, Catalog, Clause, Item, Kind, Metadata};
 use crate::db::{Cell, ConnectionInfo, FetchResult, Session};
 
 const REFRESH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::R);
@@ -30,7 +30,7 @@ const WIDTH: f32 = 460.0;
 // ---------------------------------------------------------------------------------------------
 
 enum Entry {
-    Loading { rx: [Option<oneshot::Receiver<FetchResult>>; 3], rows: [Option<Vec<Vec<Cell>>>; 3] },
+    Loading { rx: [Option<oneshot::Receiver<FetchResult>>; 4], rows: [Option<Vec<Vec<Cell>>>; 4] },
     Loaded(Catalog),
     /// Why loading failed; kept (and shown) until retried with Ctrl+Space or refreshed.
     Failed(String),
@@ -109,9 +109,9 @@ impl MetaCache {
             if let Some(why) = failed {
                 tracing::warn!("IntelliSense catalog load failed: {why}");
                 *entry = Entry::Failed(why);
-            } else if let [Some(_), Some(_), Some(_)] = rows {
-                let [Some(s), Some(o), Some(c)] = std::mem::take(rows) else { continue };
-                *entry = Entry::Loaded(Catalog::from_rows(s, o, c));
+            } else if let [Some(_), Some(_), Some(_), Some(_)] = rows {
+                let [Some(s), Some(o), Some(c), Some(p)] = std::mem::take(rows) else { continue };
+                *entry = Entry::Loaded(Catalog::from_rows(s, o, c, p));
             }
         }
     }
@@ -283,7 +283,9 @@ pub(super) fn after_edit(
         if st.active && cx.prefix.is_empty() && cx.qualifier.is_empty() {
             st.active = false;
         } else if !st.active && auto_popup && typed && st.dismissed_at != Some(word.start) {
-            st.active = after_dot || cx.prefix.chars().filter(|c| c.is_alphanumeric() || *c == '_').count() >= 2;
+            // An EXEC's parameters open on the `@`.
+            let param = cx.clause == Clause::Parameters && cx.prefix.starts_with('@');
+            st.active = after_dot || param || cx.prefix.chars().filter(|c| c.is_alphanumeric() || *c == '_').count() >= 2;
         }
     } else if st.active && word.start != st.word.start {
         // The caret moved to another word.
@@ -374,6 +376,7 @@ fn kind_color(kind: Kind, dark: bool) -> Color32 {
         Kind::Column => ((156, 220, 254), (0, 100, 150)),
         Kind::Procedure => ((220, 180, 100), (150, 90, 0)),
         Kind::Schema | Kind::Database => ((200, 200, 120), (110, 110, 0)),
+        Kind::Parameter => ((240, 160, 120), (170, 70, 20)),
     };
     let (r, g, b) = if dark { d } else { l };
     Color32::from_rgb(r, g, b)
@@ -513,21 +516,22 @@ mod tests {
     use super::*;
 
     /// A cache entry loading from three channels the test answers.
-    fn loading(cache: &mut MetaCache, key: &str, db: &str) -> [oneshot::Sender<FetchResult>; 3] {
+    fn loading(cache: &mut MetaCache, key: &str, db: &str) -> [oneshot::Sender<FetchResult>; 4] {
         let (a, ra) = oneshot::channel();
         let (b, rb) = oneshot::channel();
         let (c, rc) = oneshot::channel();
+        let (d, rd) = oneshot::channel();
         cache.entries.insert(
             (key.into(), db.to_lowercase()),
-            Entry::Loading { rx: [Some(ra), Some(rb), Some(rc)], rows: Default::default() },
+            Entry::Loading { rx: [Some(ra), Some(rb), Some(rc), Some(rd)], rows: Default::default() },
         );
-        [a, b, c]
+        [a, b, c, d]
     }
 
     #[test]
     fn a_failed_load_says_why_and_ctrl_space_retries() {
         let mut cache = MetaCache::default();
-        let [schemas, objects, columns] = loading(&mut cache, "srv", "Sales");
+        let [schemas, objects, columns, _params] = loading(&mut cache, "srv", "Sales");
         assert_eq!(cache.notice("srv", "sales").as_deref(), Some("Loading IntelliSense for sales…"));
 
         let _ = schemas.send(Ok((vec![], vec![])));
