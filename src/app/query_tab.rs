@@ -140,13 +140,30 @@ impl SqlKraftApp {
             }
             _ => (tab.text.clone(), 0),
         };
-        let batches = sql::split_batches(&text, offset);
+        if self.settings.confirm_unfiltered_writes {
+            let found = crate::safety::unfiltered_writes(&text, offset);
+            if !found.is_empty() {
+                self.prompt = Some(Prompt::UnfilteredWrite { tab: tab.id, text, line_offset: offset, found });
+                return;
+            }
+        }
+        self.run_text(idx, &text, offset);
+    }
+
+    /// Runs `text` (the tab's script or selection, starting at editor line `offset`) on the
+    /// tab's connection, with no further checks.
+    pub(super) fn run_text(&mut self, idx: usize, text: &str, offset: usize) {
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        if tab.status == ExecStatus::Running {
+            return;
+        }
+        let batches = sql::split_batches(text, offset);
         if batches.is_empty() {
             return;
         }
         let Some(session) = tab.session.as_mut() else { return };
         session.execute(batches);
-        tab.completion.ran_ddl = crate::completion::has_ddl(&text);
+        tab.completion.ran_ddl = crate::completion::has_ddl(text);
         tab.results.clear();
         tab.messages.clear();
         tab.selected_cell = None;

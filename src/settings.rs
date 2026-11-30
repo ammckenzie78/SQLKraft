@@ -30,6 +30,8 @@ pub struct Settings {
     pub recent_folders: std::collections::BTreeMap<String, Vec<String>>,
     /// The Properties pane (F4) is open.
     pub show_properties: bool,
+    /// Ask before running `DELETE` / `UPDATE` without `WHERE`, or `TRUNCATE TABLE`.
+    pub confirm_unfiltered_writes: bool,
 }
 
 impl Default for Settings {
@@ -45,6 +47,7 @@ impl Default for Settings {
             dir: None,
             recent_folders: Default::default(),
             show_properties: false,
+            confirm_unfiltered_writes: true,
         }
     }
 }

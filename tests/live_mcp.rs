@@ -128,6 +128,12 @@ fn run_query_can_write_when_allowed() {
     assert_eq!(out["had_errors"], false, "{out}");
     let rows = f.fetch(&format!("SELECT COUNT(*) FROM [{db}].dbo.Customers"));
     assert_eq!(rows[0][0].as_deref(), Some("3"));
+
+    // Writes are allowed, but not to every row at once.
+    let (text, err) = tool(&mut b, "run_query", json!({ "connection": CONN, "database": db, "sql": "DELETE FROM dbo.Customers" }));
+    assert!(err && text.contains("no WHERE clause"), "{text}");
+    let rows = f.fetch(&format!("SELECT COUNT(*) FROM [{db}].dbo.Customers"));
+    assert_eq!(rows[0][0].as_deref(), Some("3"));
 }
 
 /// The window side of `sqlkraft --mcp`: token check, then tools answered with the window's

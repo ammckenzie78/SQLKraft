@@ -5,6 +5,7 @@ use eframe::egui::{self, Color32, Key};
 use super::query_tab::apply_tab_event;
 use super::{SqlKraftApp, server_entry};
 use crate::db::{AuthKind, ConnectionInfo, Encrypt, Event, Session};
+use crate::safety::UnfilteredWrite;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum DialogPurpose {
@@ -24,6 +25,8 @@ pub(super) struct ConnectDialog {
 pub(super) enum Prompt {
     CloseTab(u64),
     Quit,
+    /// The query in tab `tab` changes whole tables; run `text` only if the user says so.
+    UnfilteredWrite { tab: u64, text: String, line_offset: usize, found: Vec<UnfilteredWrite> },
 }
 
 impl SqlKraftApp {
@@ -221,6 +224,9 @@ impl SqlKraftApp {
     }
 
     pub(super) fn prompts(&mut self, ctx: &egui::Context) {
+        if matches!(self.prompt, Some(Prompt::UnfilteredWrite { .. })) {
+            return self.unfiltered_write_prompt(ctx);
+        }
         let Some(prompt) = &self.prompt else { return };
         enum Choice {
             Save,
@@ -237,6 +243,7 @@ impl SqlKraftApp {
                 let n = self.tabs.iter().filter(|t| t.dirty()).count();
                 format!("{n} query window(s) have unsaved changes. Quit anyway?")
             }
+            Prompt::UnfilteredWrite { .. } => return,
         };
         let is_quit = matches!(prompt, Prompt::Quit);
         egui::Modal::new(egui::Id::unique("prompt")).show(ctx, |ui| {
@@ -274,6 +281,48 @@ impl SqlKraftApp {
                 self.allow_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            (Prompt::UnfilteredWrite { .. }, _) => {}
+        }
+    }
+
+    /// "This changes every row" before running a DELETE / UPDATE without WHERE. Cancel is the
+    /// safe default: Escape or clicking outside cancels; nothing runs until "Execute Anyway".
+    fn unfiltered_write_prompt(&mut self, ctx: &egui::Context) {
+        let Some(Prompt::UnfilteredWrite { found, .. }) = &self.prompt else { return };
+        const SHOWN: usize = 8;
+        let (mut run, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("unfiltered_write_prompt")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading("⚠ Change every row?");
+            ui.add_space(4.0);
+            let n = found.len();
+            ui.label(if n == 1 {
+                "This statement affects every row of its table:".to_string()
+            } else {
+                format!("These {n} statements affect every row of their tables:")
+            });
+            ui.add_space(4.0);
+            for f in found.iter().take(SHOWN) {
+                ui.colored_label(Color32::from_rgb(220, 140, 60), egui::RichText::new(f.to_string()).monospace());
+            }
+            if n > SHOWN {
+                ui.label(format!("…and {} more.", n - SHOWN));
+            }
+            ui.add_space(6.0);
+            ui.small("Add a WHERE clause to limit it, or run it anyway if every row is meant.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                run = ui.button("Execute Anyway").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel || modal.should_close() {
+            self.prompt = None;
+        } else if run
+            && let Some(Prompt::UnfilteredWrite { tab, text, line_offset, .. }) = self.prompt.take()
+            && let Some(i) = self.tab_index(tab)
+        {
+            self.run_text(i, &text, line_offset);
         }
     }
 

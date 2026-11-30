@@ -350,6 +350,36 @@ fn live_wide_results_scroll_horizontally() {
     assert!(x <= 1400.0, "could not scroll to the last column: its right edge is at x = {x}");
 }
 
+/// F5 on a DELETE without WHERE asks first: Cancel runs nothing, Execute Anyway runs it.
+#[test]
+fn live_delete_without_where_asks_before_running() {
+    let info = live_or_skip!();
+    let mut ui = Ui::start(Settings::default());
+    ui.connect(&info);
+    ui.click("📝 New Query");
+    // Deferred name resolution: the SELECT runs, then the DELETE fails on the missing table.
+    let sql = "SELECT 1 AS ran_anyway\nDELETE FROM dbo.NoSuchTable";
+    ui.harness.get_by_role(Role::MultilineTextInput).set_text_value_accesskit(sql);
+    ui.harness.run_ok();
+
+    ui.harness.key_press(egui::Key::F5);
+    ui.harness.run_ok();
+    assert!(ui.has("⚠ Change every row?"));
+    assert!(ui.has("Line 2: DELETE dbo.NoSuchTable has no WHERE clause"));
+    ui.click("Cancel");
+    assert!(!ui.has("⚠ Change every row?"));
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(50));
+        ui.harness.step();
+    }
+    assert!(ui.harness.query_by_label("ran_anyway").is_none(), "Cancel must not run the query");
+
+    ui.harness.key_press(egui::Key::F5);
+    ui.harness.run_ok();
+    ui.click("Execute Anyway");
+    ui.wait_until("the result grid", Duration::from_secs(30), |ui| ui.harness.query_by_label("ran_anyway").is_some());
+}
+
 /// Columns size themselves to their data (within limits), and a new run in the same tab
 /// re-sizes them instead of keeping the previous result set's widths.
 #[test]
