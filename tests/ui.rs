@@ -443,8 +443,8 @@ fn suggestion(start: &str) -> By<'_> {
     By::new().role(Role::ListBoxOption).predicate(move |n| n.label().is_some_and(|l| l.starts_with(start)))
 }
 
-/// Completion in a query on the fixture database: `dbo.Cu` offers Customers and Tab accepts
-/// it; `c.` after `FROM dbo.Customers c` offers its columns (Esc closes the list, Ctrl+Space
+/// Completion in a query on the fixture database: `dbo.Cu` offers Customers (and, after it,
+/// ActiveCustomers) and Tab accepts Customers; `c.` after `FROM dbo.Customers c` offers its columns (Esc closes the list, Ctrl+Space
 /// brings it back, Enter accepts).
 #[test]
 fn live_completion_offers_tables_and_alias_columns() {
@@ -478,7 +478,7 @@ fn live_completion_offers_tables_and_alias_columns() {
     ui.harness.get_by_role(Role::MultilineTextInput).type_text("SELECT * FROM dbo.Cu");
     ui.harness.run_ok();
     ui.wait_until("Customers to be offered", Duration::from_secs(30), |ui| ui.harness.query(suggestion("Customers table dbo")).is_some());
-    assert!(ui.harness.query(suggestion("ActiveCustomers")).is_none(), "only names matching Cu");
+    assert!(ui.harness.query(suggestion("ActiveCustomers")).is_some(), "names containing Cu are offered too, after the prefix matches");
     ui.harness.key_press(egui::Key::Tab);
     ui.harness.run_ok();
     assert_eq!(ui.editor_text(), "SELECT * FROM dbo.Customers");

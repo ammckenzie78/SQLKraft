@@ -245,7 +245,11 @@ fn ranking() {
     assert_eq!(score("od", "order_date"), Some(2));
     assert_eq!(score("ord_da", "order_date"), Some(2));
     assert_eq!(score("ol", "Order Lines"), Some(2));
-    assert_eq!(score("id", "CustomerId"), None, "the first segment must match");
+    assert_eq!(score("id", "CustomerId"), Some(3), "a later word");
+    assert_eq!(score("lines", "order_lines"), Some(3));
+    assert_eq!(score("date", "order_date"), Some(3));
+    assert_eq!(score("tome", "CustomerId"), Some(4), "anywhere");
+    assert_eq!(score("RDER_D", "order_date"), Some(4));
     assert_eq!(score("xyz", "CustomerId"), None);
     assert_eq!(segments("XMLParser2"), ["XML", "Parser", "2"]);
     assert_eq!(segments("order_lines"), ["order", "lines"]);
@@ -295,4 +299,24 @@ fn catalog_queries_name_the_database() {
     assert_eq!(c.find(None, "customers").map(|o| o.schema.as_str()), Some("dbo"));
     assert_eq!(c.find(Some("SALES"), "order lines").map(|o| o.kind), Some(ObjKind::Table));
     assert_eq!(c.columns("DBO", "customers")[1], Column { name: "Name".into(), type_name: "nvarchar(100), not null".into() });
+}
+
+#[test]
+fn matches_anywhere_in_names() {
+    // Columns: prefix matches first, then later words, then anywhere.
+    assert_eq!(names("SELECT o.id| FROM dbo.Orders o"), ["CustomerId", "OrderId"]);
+    assert_eq!(names("SELECT o.ord| FROM dbo.Orders o")[..2], ["order_date", "OrderId"]);
+    assert_eq!(score("i", "CustomerId"), None, "one letter only matches from the start");
+    assert_eq!(names("SELECT o.tome| FROM dbo.Orders o"), ["CustomerId"]);
+    assert_eq!(names("SELECT * FROM dbo.Customers c WHERE c.mai|"), ["Email"]);
+    // Objects: `stomer` finds Customers, ActiveCustomers and GetCustomer.
+    let n = names("SELECT * FROM stomer|");
+    assert!(["Customers", "ActiveCustomers"].iter().all(|t| n.contains(&t.to_string())), "{n:?}");
+    assert_eq!(names("EXEC stomer|"), ["GetCustomer"]);
+    assert_eq!(names("SELECT * FROM lines|")[..2], ["LinesFor", "Order Lines"], "prefix before a later word");
+    // Keywords and built-in functions still match only from the start of a word.
+    let n = names("SELECT * FROM dbo.Orders o in|");
+    assert!(n.iter().all(|w| w.to_uppercase().starts_with("IN") || !matches!(w.as_str(), "JOIN" | "BEGIN")), "{n:?}");
+    assert!(!n.iter().any(|w| w == "JOIN"), "{n:?}");
+    assert!(!names("SELECT ount|").iter().any(|w| w == "COUNT"));
 }
