@@ -128,10 +128,17 @@ impl Ui {
         let field = |value: &'static str| By::new().role(Role::TextInput).value(value);
         self.harness.get(field("localhost")).set_text_value_accesskit(&info.server);
         self.harness.run_ok();
-        self.harness.get(field("sa")).set_text_value_accesskit(&info.user);
-        self.harness.run_ok();
-        self.harness.get_by_role(Role::PasswordInput).set_text_value_accesskit(&info.password);
-        self.harness.run_ok();
+        if info.auth.needs_password() {
+            self.harness.get(field("sa")).set_text_value_accesskit(&info.user);
+            self.harness.run_ok();
+            self.harness.get_by_role(Role::PasswordInput).set_text_value_accesskit(&info.password);
+            self.harness.run_ok();
+        } else {
+            // No SQLKRAFT_TEST_USER: pick the same authentication the fixture used.
+            self.harness.get(By::new().role(Role::ComboBox).value("SQL Server Authentication")).click();
+            self.harness.run_ok();
+            self.click(info.auth.label());
+        }
         self.harness.get_by_label("Connect").click();
         self.harness.step();
 
@@ -299,6 +306,52 @@ fn live_connect_and_script_procedure_as_create() {
     // `CREATE OR ALTER PROCEDURE` on SQL Server 2016 SP1+, `CREATE PROCEDURE` before.
     assert!(text.contains("CREATE") && text.contains("PROCEDURE dbo.GetCustomer"), "{text}");
     assert!(text.contains(&format!("USE [{}]", fixture.db)), "{text}");
+}
+
+/// With a database highlighted in the Object Explorer, Ctrl+N (and New Query) opens the query in
+/// that database; a node outside any database gives the server's default.
+#[test]
+fn live_new_query_uses_the_highlighted_database() {
+    let info = live_or_skip!();
+    let fixture = common::Fixture::new(info.clone());
+    let mut ui = Ui::start(Settings::default());
+    let connected = ui.connect(&info);
+
+    let server_label = text_of(&ui.harness.get_by_label_contains(&connected).accesskit_node()).unwrap();
+    for step in [server_label.as_str(), "Databases", fixture.db.as_str()] {
+        let what = format!("tree node {step}");
+        ui.wait_until(&what, Duration::from_secs(30), |ui| ui.harness.query(tree_label(step)).is_some());
+        ui.harness.get(tree_label(step)).scroll_to_me();
+        ui.harness.run_ok();
+        ui.harness.get(tree_label(step)).click();
+        ui.harness.run_ok();
+    }
+
+    // The fixture database is highlighted: Ctrl+N opens a query there.
+    ui.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::N);
+    ui.harness.run_ok();
+    assert!(ui.harness.query_by_label_contains("SQLQuery1.sql").is_some());
+    ui.wait_until("SQLQuery1 to use the fixture database", Duration::from_secs(30), |ui| {
+        db_combo(ui).as_deref() == Some(fixture.db.as_str())
+    });
+
+    // The server node is in no database, so the toolbar's New Query uses the login's default
+    // database rather than the active tab's.
+    ui.harness.get(tree_label(&server_label)).click();
+    ui.harness.run_ok();
+    ui.click("📝 New Query");
+    assert!(ui.harness.query_by_label_contains("SQLQuery2.sql").is_some());
+    ui.wait_until("SQLQuery2 to connect", Duration::from_secs(30), |ui| {
+        db_combo(ui).is_some_and(|d| d != "<database>")
+    });
+    assert_ne!(db_combo(&ui).as_deref(), Some(fixture.db.as_str()));
+}
+
+/// The active tab's database picker text.
+fn db_combo(ui: &Ui) -> Option<String> {
+    let combo = ui.harness.query(By::new().role(Role::ComboBox))?;
+    let node = combo.accesskit_node();
+    node.value().or_else(|| node.label())
 }
 
 /// The results pane keeps its height while it has little to show (e.g. the moment a query
