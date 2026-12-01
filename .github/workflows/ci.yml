@@ -120,7 +120,10 @@ jobs:
           sql "SELECT @@VERSION"
           sql "CREATE LOGIN sqlkraft_test WITH PASSWORD = N'$TEST_PASSWORD', CHECK_POLICY = OFF; ALTER SERVER ROLE dbcreator ADD MEMBER sqlkraft_test;"
           # tests/live_agent.rs creates its own job and reads the msdb job tables, which
-          # SQLAgentUserRole alone can't. Agent itself doesn't need to run.
+          # SQLAgentUserRole alone can't. Agent itself doesn't need to run, but Agent's first
+          # start is what fills msdb's subsystem list, and sp_add_jobstep needs sysadmin to
+          # fill it itself, so do it here as sa.
+          sql "EXEC msdb.dbo.sp_verify_subsystems 1;"
           sql "USE msdb; CREATE USER sqlkraft_test FOR LOGIN sqlkraft_test; ALTER ROLE SQLAgentUserRole ADD MEMBER sqlkraft_test; GRANT SELECT ON dbo.sysjobs TO sqlkraft_test; GRANT SELECT ON dbo.sysjobsteps TO sqlkraft_test; GRANT SELECT ON dbo.sysschedules TO sqlkraft_test; GRANT SELECT ON dbo.sysjobschedules TO sqlkraft_test; GRANT SELECT ON dbo.sysjobservers TO sqlkraft_test; GRANT SELECT ON dbo.sysoperators TO sqlkraft_test; GRANT SELECT ON dbo.sysproxies TO sqlkraft_test;"
 
       - name: Live tests
