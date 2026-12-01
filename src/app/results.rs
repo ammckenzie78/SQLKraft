@@ -190,9 +190,27 @@ fn grids_view(ui: &mut egui::Ui, tab: &mut QueryTab) {
                 // grid has more columns, so the grid's bars are solid and drawn when needed.
                 ui.scope(|ui| {
                     ui.spacing_mut().scroll = egui::style::ScrollStyle { bar_width: 10.0, ..egui::style::ScrollStyle::solid() };
-                    egui::ScrollArea::horizontal().id_salt(("grid-h", gi)).auto_shrink(false).show(ui, |ui| {
-                        result_grid(ui, gi, grid, reset_widths, selected, &mut clicked, &mut copy, per_grid - 28.0);
-                    });
+                    // The table's own vertical bar sits at the right edge of the whole table, which is
+                    // inside the horizontal scroll area and so off screen for a wide grid. It is hidden
+                    // and a bar is drawn at the right edge of the visible area instead.
+                    let scroll = ui.spacing().scroll;
+                    let bar_w = scroll.bar_width;
+                    let full = ui.available_rect_before_wrap();
+                    let vbar_id = egui::Id::unique(("grid-vbar", tab_id, gi));
+                    let scroll_to: Option<f32> = ui.data_mut(|d| d.remove_temp(vbar_id));
+                    let body = egui::ScrollArea::horizontal()
+                        .id_salt(("grid-h", gi))
+                        .auto_shrink(false)
+                        .max_width(full.width() - bar_w - scroll.bar_inner_margin)
+                        .show(ui, |ui| {
+                            result_grid(ui, gi, grid, reset_widths, selected, &mut clicked, &mut copy, per_grid - 28.0, scroll_to)
+                        })
+                        .inner;
+                    let x = egui::Rangef::new(full.right() - bar_w, full.right());
+                    if let Some(offset) = grid_vscrollbar(ui, vbar_id, x, &body) {
+                        ui.data_mut(|d| d.insert_temp(vbar_id, offset));
+                        ui.ctx().request_repaint();
+                    }
                 });
             });
             if n > 1 {
@@ -218,7 +236,8 @@ fn result_grid(
     clicked: &mut Option<(usize, usize, usize)>,
     copy: &mut Option<String>,
     height: f32,
-) {
+    scroll_to: Option<f32>,
+) -> egui::scroll_area::ScrollAreaOutput<()> {
     let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
     let num_w = (grid.rows.len().max(1).to_string().len() as f32) * 8.0 + 14.0;
     let sel_bg = ui.visuals().selection.bg_fill;
@@ -231,6 +250,7 @@ fn result_grid(
         .auto_shrink(false)
         .min_scrolled_height(0.0)
         .max_scroll_height(height)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .sense(egui::Sense::click())
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(num_w));
@@ -241,6 +261,9 @@ fn result_grid(
     // measured widths changed, i.e. a new result set or more sample rows arrived.
     if reset_widths {
         tb.reset();
+    }
+    if let Some(y) = scroll_to {
+        tb = tb.vertical_scroll_offset(y);
     }
     tb.header(row_h + 2.0, |mut header| {
         header.col(|_| {});
@@ -314,7 +337,52 @@ fn result_grid(
                 });
             }
         });
-    });
+    })
+}
+
+/// Draws the vertical scroll bar for a grid body in the column `x`, beside the visible part of
+/// the grid. Returns the offset to scroll the body to while the bar is pressed or dragged.
+fn grid_vscrollbar(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    x: egui::Rangef,
+    body: &egui::scroll_area::ScrollAreaOutput<()>,
+) -> Option<f32> {
+    let view_h = body.inner_rect.height();
+    let max_offset = body.content_size.y - view_h;
+    if view_h <= 0.0 || max_offset <= 0.5 {
+        return None;
+    }
+    let track = egui::Rect::from_x_y_ranges(x, body.inner_rect.y_range());
+    let handle_h = (track.height() * view_h / body.content_size.y)
+        .max(ui.spacing().scroll.handle_min_length)
+        .min(track.height());
+    let travel = (track.height() - handle_h).max(1.0);
+    let offset = body.state.clamped_offset().y.clamp(0.0, max_offset);
+    let handle_top = track.top() + travel * offset / max_offset;
+    let handle = egui::Rect::from_x_y_ranges(x, handle_top..=handle_top + handle_h);
+
+    let resp = ui.interact(track, id, egui::Sense::click_and_drag());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, "Rows scroll bar"));
+    let grab_id = id.with("grab");
+    let mut new_offset = None;
+    match resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on()) {
+        Some(p) => {
+            // Where on the handle it was grabbed; pressing the track centres the handle there.
+            let grab = ui.data_mut(|d| {
+                *d.get_temp_mut_or_insert_with(grab_id, || if handle.contains(p) { p.y - handle_top } else { handle_h / 2.0 })
+            });
+            let top = (p.y - grab - track.top()).clamp(0.0, travel);
+            new_offset = Some(top / travel * max_offset);
+        }
+        None => ui.data_mut(|d| d.remove::<f32>(grab_id)),
+    }
+
+    let visuals = ui.style().interact(&resp);
+    let radius = x.span() / 2.0;
+    ui.painter().rect_filled(track, radius, ui.visuals().extreme_bg_color);
+    ui.painter().rect_filled(handle, radius, visuals.bg_fill);
+    new_offset
 }
 
 fn header_tsv(cols: &[ColumnMeta]) -> String {

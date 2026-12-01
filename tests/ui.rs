@@ -403,6 +403,50 @@ fn live_wide_results_scroll_horizontally() {
     assert!(x <= 1400.0, "could not scroll to the last column: its right edge is at x = {x}");
 }
 
+/// A wide result set's vertical scroll bar stays beside the visible part of the grid, where it
+/// can be dragged. It used to sit at the far right of the whole table, off screen.
+#[test]
+fn live_wide_results_scroll_vertically_from_an_on_screen_bar() {
+    let info = live_or_skip!();
+    let mut ui = Ui::start(Settings::default());
+    ui.connect(&info);
+    ui.click("📝 New Query");
+    // Text values, so the only numbers in the grid are its row numbers.
+    let cols: Vec<String> = (1..=40).map(|i| format!("'v{i}' AS [a_fairly_long_column_name_{i:02}]")).collect();
+    let sql = format!("SELECT TOP 500 {} FROM sys.all_objects", cols.join(", "));
+    ui.harness.get_by_role(Role::MultilineTextInput).set_text_value_accesskit(&sql);
+    ui.harness.run_ok();
+    ui.harness.key_press(egui::Key::F5);
+    ui.wait_until("the result grid", Duration::from_secs(30), |ui| ui.harness.query_by_label("a_fairly_long_column_name_01").is_some());
+    for _ in 0..5 {
+        ui.harness.step();
+    }
+    let row = |ui: &Ui, n: &str| ui.harness.query(By::new().predicate(|node| text_of(node).as_deref() == Some(n))).map(|r| r.rect());
+    assert!(row(&ui, "1").is_some(), "the first row is shown");
+    assert!(row(&ui, "500").is_none(), "the last row starts off-screen");
+
+    let bar = ui.harness.get_by_label("Rows scroll bar").rect();
+    assert!(bar.max.x <= 1400.0, "the scroll bar is off screen: {bar:?}");
+    assert!(bar.y_range().contains(row(&ui, "1").unwrap().center().y), "the bar spans the rows: {bar:?}");
+
+    // Drag the bar from its top to the bottom of the window.
+    let x = bar.center().x;
+    let from = egui::pos2(x, bar.top() + 2.0);
+    ui.harness.hover_at(from);
+    ui.harness.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    ui.harness.step();
+    for i in 1..=10 {
+        ui.harness.hover_at(egui::pos2(x, from.y + 50.0 * i as f32));
+        ui.harness.step();
+    }
+    let to = egui::pos2(x, 900.0);
+    ui.harness.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..5 {
+        ui.harness.step();
+    }
+    assert!(row(&ui, "500").is_some(), "dragging the bar scrolls to the last row");
+}
+
 /// F5 on a DELETE without WHERE asks first: Cancel runs nothing, Execute Anyway runs it.
 #[test]
 fn live_delete_without_where_asks_before_running() {
