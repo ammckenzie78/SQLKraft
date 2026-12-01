@@ -6,7 +6,7 @@
 //! user who can see the object can read.
 
 use crate::db::{Cell, ConnectionInfo, ServerFacts};
-use crate::explorer::{NodeKind, type_spec};
+use crate::explorer::{NodeKind, job_id_sql, type_spec};
 use crate::sql::{quote_ident, quote_literal};
 
 /// How a raw value is shown.
@@ -23,6 +23,11 @@ pub enum Fmt {
     Pages,
     /// `name|max_length|precision|scale` shown as `nvarchar(50)` etc.
     Type,
+    /// An Agent duration packed as the integer `HHMMSS`, shown as `h:mm:ss`.
+    Duration,
+    /// An Agent schedule's `freq_*` and `active_*` columns joined with `|` (see
+    /// [`schedule_columns`]), shown as a sentence.
+    Schedule,
 }
 
 #[derive(Debug, Clone)]
@@ -105,7 +110,134 @@ pub fn format_value(v: Option<&str>, fmt: Fmt) -> String {
                 _ => v.to_string(),
             }
         }
+        Fmt::Duration => match v.parse::<i64>() {
+            Ok(d) => format!("{}:{:02}:{:02}", d / 10000, d / 100 % 100, d % 100),
+            Err(_) => v.to_string(),
+        },
+        Fmt::Schedule => {
+            let n: Vec<i64> = v.split('|').filter_map(|x| x.parse().ok()).collect();
+            match <[i64; 10]>::try_from(n) {
+                Ok(n) => describe_schedule(&n),
+                Err(_) => v.to_string(),
+            }
+        }
     }
+}
+
+/// The `sysschedules` columns `Fmt::Schedule` reads, in order, for a table aliased `sc`.
+pub fn schedule_columns() -> String {
+    [
+        "freq_type",
+        "freq_interval",
+        "freq_subday_type",
+        "freq_subday_interval",
+        "freq_relative_interval",
+        "freq_recurrence_factor",
+        "active_start_date",
+        "active_end_date",
+        "active_start_time",
+        "active_end_time",
+    ]
+    .iter()
+    .map(|c| format!("CAST(sc.{c} AS nvarchar(12))"))
+    .collect::<Vec<_>>()
+    .join(" + N'|' + ")
+}
+
+/// `yyyymmdd` as `yyyy-mm-dd`.
+fn agent_date(d: i64) -> String {
+    format!("{:04}-{:02}-{:02}", d / 10000, d / 100 % 100, d % 100)
+}
+
+/// `hhmmss` as `hh:mm:ss`.
+fn agent_time(t: i64) -> String {
+    format!("{:02}:{:02}:{:02}", t / 10000, t / 100 % 100, t % 100)
+}
+
+fn plural(n: i64, unit: &str) -> String {
+    if n == 1 { unit.to_string() } else { format!("{n} {unit}s") }
+}
+
+/// A schedule as SSMS's summary sentence, from the columns of [`schedule_columns`].
+fn describe_schedule(n: &[i64; 10]) -> String {
+    let [ty, interval, subday_type, subday_interval, relative, recurrence, start_date, end_date, start_time, end_time] =
+        *n;
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    let recurs = match ty {
+        1 => return format!("Once on {} at {}", agent_date(start_date), agent_time(start_time)),
+        64 => return "Start automatically when SQL Server Agent starts".into(),
+        128 => return "Start whenever the CPUs become idle".into(),
+        4 => format!("Every {}", plural(interval, "day")),
+        8 => {
+            let days: Vec<&str> = (0..7).filter(|i| interval & (1 << i) != 0).map(|i| DAYS[i]).collect();
+            format!("Every {} on {}", plural(recurrence, "week"), days.join(", "))
+        }
+        16 => format!("Day {interval} of every {}", plural(recurrence, "month")),
+        32 => {
+            let which = match relative {
+                1 => "first",
+                2 => "second",
+                4 => "third",
+                8 => "fourth",
+                16 => "last",
+                _ => "?",
+            };
+            let day = match interval {
+                1..=7 => DAYS[interval as usize - 1],
+                8 => "day",
+                9 => "weekday",
+                10 => "weekend day",
+                _ => "?",
+            };
+            format!("The {which} {day} of every {}", plural(recurrence, "month"))
+        }
+        _ => return format!("Unknown frequency type {ty}"),
+    };
+    let when = match subday_type {
+        2 | 4 | 8 => {
+            let unit = match subday_type {
+                2 => "second",
+                4 => "minute",
+                _ => "hour",
+            };
+            format!(
+                "every {} between {} and {}",
+                plural(subday_interval, unit),
+                agent_time(start_time),
+                agent_time(end_time)
+            )
+        }
+        _ => format!("at {}", agent_time(start_time)),
+    };
+    let mut out = format!("{recurs} {when}, starting {}", agent_date(start_date));
+    if end_date != 99991231 {
+        out.push_str(&format!(", ending {}", agent_date(end_date)));
+    }
+    out
+}
+
+/// An Agent `yyyymmdd` date and `hhmmss` time column pair as a datetime, or NULL when not set.
+fn agent_datetime(date: &str, time: &str) -> String {
+    format!(
+        "CASE WHEN {date} > 0 THEN DATEADD(second, {time} / 10000 * 3600 + {time} / 100 % 100 * 60 + {time} % 100, \
+         CONVERT(datetime, CAST({date} AS char(8)), 112)) END"
+    )
+}
+
+/// The text of a step's on-success or on-failure action.
+fn step_action(action: &str, step: &str) -> String {
+    format!(
+        "CASE {action} WHEN 1 THEN N'Quit the job reporting success' WHEN 2 THEN N'Quit the job reporting failure' \
+         WHEN 3 THEN N'Go to the next step' WHEN 4 THEN N'Go to step ' + CAST({step} AS nvarchar(10)) END"
+    )
+}
+
+/// The text of a run outcome (`sysjobservers.last_run_outcome`, `sysjobsteps.last_run_outcome`).
+fn run_outcome(col: &str) -> String {
+    format!(
+        "CASE {col} WHEN 0 THEN N'Failed' WHEN 1 THEN N'Succeeded' WHEN 2 THEN N'Retry' WHEN 3 THEN N'Canceled' \
+         WHEN 4 THEN N'In progress' ELSE N'Unknown' END"
+    )
 }
 
 fn group_thousands(n: i64) -> String {
@@ -132,6 +264,10 @@ pub fn type_name(kind: &NodeKind) -> &'static str {
         NodeKind::Column { .. } => "Column",
         NodeKind::Index { .. } => "Index",
         NodeKind::Login { .. } => "Login",
+        NodeKind::AgentFolder => "SQL Server Agent",
+        NodeKind::Job { .. } => "Job",
+        NodeKind::JobStep { .. } => "Job Step",
+        NodeKind::JobSchedule { .. } => "Schedule",
         NodeKind::Leaf => "Item",
         _ => "Folder",
     }
@@ -559,6 +695,118 @@ pub fn query(kind: &NodeKind) -> Option<PropQuery> {
                 quote_literal(name)
             ),
         ),
+        NodeKind::AgentFolder => PropQuery::new(
+            vec![
+                f("General", "Agent XPs enabled", "(SELECT value_in_use FROM sys.configurations WHERE name = N'Agent XPs')", Bool),
+                f("General", "Jobs", "(SELECT COUNT(*) FROM msdb.dbo.sysjobs)", Int),
+                f("General", "Enabled jobs", "(SELECT COUNT(*) FROM msdb.dbo.sysjobs WHERE enabled = 1)", Int),
+            ],
+            "",
+        ),
+        NodeKind::Job { job_id, .. } => {
+            let id = job_id_sql(job_id);
+            let next = "(SELECT MIN(CASE WHEN js.next_run_date > 0 THEN DATEADD(second, js.next_run_time / 10000 * 3600 \
+                        + js.next_run_time / 100 % 100 * 60 + js.next_run_time % 100, \
+                        CONVERT(datetime, CAST(js.next_run_date AS char(8)), 112)) END) \
+                        FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysschedules sc ON sc.schedule_id = js.schedule_id \
+                        WHERE js.job_id = j.job_id AND sc.enabled = 1)";
+            PropQuery::new(
+                vec![
+                    f("General", "Name", "j.name", Text),
+                    f("General", "Enabled", "j.enabled", Bool),
+                    f("General", "Description", "j.description", Text),
+                    f("General", "Category", "c.name", Text),
+                    f("General", "Owner", "SUSER_SNAME(j.owner_sid)", Text),
+                    f("General", "Date created", "j.date_created", Date),
+                    f("General", "Date modified", "j.date_modified", Date),
+                    f("General", "Job ID", "j.job_id", Text),
+                    f("Steps", "Steps", "(SELECT COUNT(*) FROM msdb.dbo.sysjobsteps s WHERE s.job_id = j.job_id)", Int),
+                    f("Steps", "Start step", "j.start_step_id", Text),
+                    f(
+                        "Schedules",
+                        "Schedules",
+                        "(SELECT COUNT(*) FROM msdb.dbo.sysjobschedules js WHERE js.job_id = j.job_id)",
+                        Int,
+                    ),
+                    f("Schedules", "Next run", next, Date),
+                    f("Last run", "Outcome", format!("CASE WHEN sv.last_run_date > 0 THEN {} END", run_outcome("sv.last_run_outcome")), Text),
+                    f("Last run", "Date", agent_datetime("sv.last_run_date", "sv.last_run_time"), Date),
+                    f("Last run", "Duration", "CASE WHEN sv.last_run_date > 0 THEN sv.last_run_duration END", Duration),
+                    f("Last run", "Message", "sv.last_outcome_message", Text),
+                    f("Notifications", "Email operator", "oe.name", Text),
+                    f(
+                        "Notifications",
+                        "Write to the Windows event log",
+                        "CASE j.notify_level_eventlog WHEN 0 THEN N'Never' WHEN 1 THEN N'When the job succeeds' \
+                         WHEN 2 THEN N'When the job fails' WHEN 3 THEN N'When the job completes' END",
+                        Text,
+                    ),
+                    f(
+                        "Notifications",
+                        "Automatically delete job",
+                        "CASE j.delete_level WHEN 0 THEN N'Never' WHEN 1 THEN N'When the job succeeds' \
+                         WHEN 2 THEN N'When the job fails' WHEN 3 THEN N'When the job completes' END",
+                        Text,
+                    ),
+                ],
+                &format!(
+                    "FROM msdb.dbo.sysjobs j \
+                     LEFT JOIN msdb.dbo.syscategories c ON c.category_id = j.category_id \
+                     LEFT JOIN msdb.dbo.sysjobservers sv ON sv.job_id = j.job_id AND sv.server_id = 0 \
+                     LEFT JOIN msdb.dbo.sysoperators oe ON oe.id = j.notify_email_operator_id AND j.notify_level_email > 0 \
+                     WHERE j.job_id = {id}"
+                ),
+            )
+        }
+        NodeKind::JobStep { job_id, step_id, .. } => PropQuery::new(
+            vec![
+                f("General", "Step ID", "s.step_id", Text),
+                f("General", "Name", "s.step_name", Text),
+                f(
+                    "General",
+                    "Type",
+                    "CASE s.subsystem WHEN N'TSQL' THEN N'T-SQL' WHEN N'CmdExec' THEN N'Operating system (CmdExec)' \
+                     WHEN N'SSIS' THEN N'SSIS package' ELSE s.subsystem END",
+                    Text,
+                ),
+                f("General", "Database", "s.database_name", Text),
+                f("General", "Run as user", "s.database_user_name", Text),
+                f("General", "Run as proxy", "p.name", Text),
+                f("General", "Command", "s.command", Text),
+                f("Advanced", "On success", step_action("s.on_success_action", "s.on_success_step_id"), Text),
+                f("Advanced", "On failure", step_action("s.on_fail_action", "s.on_fail_step_id"), Text),
+                f("Advanced", "Retry attempts", "s.retry_attempts", Int),
+                f("Advanced", "Retry interval (minutes)", "s.retry_interval", Int),
+                f("Advanced", "Output file", "s.output_file_name", Text),
+                f("Last run", "Outcome", format!("CASE WHEN s.last_run_date > 0 THEN {} END", run_outcome("s.last_run_outcome")), Text),
+                f("Last run", "Date", agent_datetime("s.last_run_date", "s.last_run_time"), Date),
+                f("Last run", "Duration", "CASE WHEN s.last_run_date > 0 THEN s.last_run_duration END", Duration),
+                f("Last run", "Retries", "CASE WHEN s.last_run_date > 0 THEN s.last_run_retries END", Int),
+            ],
+            &format!(
+                "FROM msdb.dbo.sysjobsteps s LEFT JOIN msdb.dbo.sysproxies p ON p.proxy_id = s.proxy_id \
+                 WHERE s.job_id = {} AND s.step_id = {step_id}",
+                job_id_sql(job_id)
+            ),
+        ),
+        NodeKind::JobSchedule { schedule_id, .. } => PropQuery::new(
+            vec![
+                f("General", "Name", "sc.name", Text),
+                f("General", "Enabled", "sc.enabled", Bool),
+                f("General", "Schedule ID", "sc.schedule_id", Text),
+                f("General", "Owner", "SUSER_SNAME(sc.owner_sid)", Text),
+                f("General", "Date created", "sc.date_created", Date),
+                f("General", "Date modified", "sc.date_modified", Date),
+                f("Frequency", "Summary", schedule_columns(), Schedule),
+                f(
+                    "Frequency",
+                    "Used by jobs",
+                    "(SELECT COUNT(*) FROM msdb.dbo.sysjobschedules js WHERE js.schedule_id = sc.schedule_id)",
+                    Int,
+                ),
+            ],
+            &format!("FROM msdb.dbo.sysschedules sc WHERE sc.schedule_id = {schedule_id}"),
+        ),
         _ => return None,
     })
 }
@@ -588,7 +836,10 @@ mod tests {
             NodeKind::Function { db: db.clone(), schema: schema.clone(), name: name.clone(), table_valued: false },
             NodeKind::Column { db: db.clone(), object_id: object_id.clone(), name: name.clone() },
             NodeKind::Index { db: db.clone(), object_id, name: name.clone() },
-            NodeKind::Login { name },
+            NodeKind::Login { name: name.clone() },
+            NodeKind::Job { job_id: name.clone(), name: name.clone() },
+            NodeKind::JobStep { job_id: name.clone(), step_id: 1, name: name.clone() },
+            NodeKind::JobSchedule { job_id: name.clone(), schedule_id: 1, name },
         ]
     }
 
@@ -633,7 +884,30 @@ mod tests {
     }
 
     #[test]
+    fn schedules() {
+        let d = |v: &str| format_value(Some(v), Fmt::Schedule);
+        assert_eq!(
+            d("4|1|1|0|0|0|20260101|99991231|20000|235959"),
+            "Every day at 02:00:00, starting 2026-01-01"
+        );
+        assert_eq!(
+            d("8|34|4|15|0|2|20260101|20261231|0|235959"),
+            "Every 2 weeks on Monday, Friday every 15 minutes between 00:00:00 and 23:59:59, starting 2026-01-01, ending 2026-12-31"
+        );
+        assert_eq!(d("16|15|1|0|0|1|20260101|99991231|30000|235959"), "Day 15 of every month at 03:00:00, starting 2026-01-01");
+        assert_eq!(
+            d("32|9|8|2|16|3|20260101|99991231|0|235959"),
+            "The last weekday of every 3 months every 2 hours between 00:00:00 and 23:59:59, starting 2026-01-01"
+        );
+        assert_eq!(d("1|0|0|0|0|0|20261201|99991231|143000|235959"), "Once on 2026-12-01 at 14:30:00");
+        assert_eq!(d("64|0|0|0|0|0|20260101|99991231|0|235959"), "Start automatically when SQL Server Agent starts");
+        assert_eq!(d("garbage"), "garbage");
+    }
+
+    #[test]
     fn formats() {
+        assert_eq!(format_value(Some("13005"), Fmt::Duration), "1:30:05");
+        assert_eq!(format_value(Some("1230000"), Fmt::Duration), "123:00:00");
         assert_eq!(format_value(Some("0"), Fmt::Bool), "False");
         assert_eq!(format_value(Some("1280"), Fmt::Pages), "10.00");
         assert_eq!(format_value(Some("-1234567"), Fmt::Int), "-1,234,567");

@@ -17,7 +17,7 @@ desktop app, a single binary with no .NET or ODBC, and it runs on Linux, Windows
 - Remembers recent connections. Passwords are never written to disk.
 
 **Object Explorer**
-- Each server is a lazily loaded tree: Databases (with System Databases), Tables, Views, Programmability (Stored Procedures, Functions), Columns (type, PK, identity, nullability), Indexes, and Security → Logins.
+- Each server is a lazily loaded tree: Databases (with System Databases), Tables, Views, Programmability (Stored Procedures, Functions), Columns (type, PK, identity, nullability), Indexes, Security → Logins, and SQL Server Agent → Jobs (with each job's Steps and Schedules). The Agent folder is hidden on Express and Azure SQL Database, which have no Agent. Jobs are read-only for now.
 - Right-click actions: *New Query*, *Select Top 1000 Rows*, *Script as SELECT*, *Script as CREATE* (tables, views, procedures, functions), *Execute Stored Procedure*, *Copy name*, *Refresh*, *Reconnect*, *Disconnect*.
 - Double-clicking a table or view runs Select Top 1000 Rows.
 
@@ -41,6 +41,7 @@ desktop app, a single binary with no .NET or ODBC, and it runs on Linux, Windows
 - Databases: owner, status, size, recovery model, compatibility level and the usual options.
 - Tables, views, procedures and functions: dates, row counts and space used, filegroups, module options, and MS_Description.
 - Columns, indexes and logins: type, nullability, defaults, identity, key and included columns, index options, password policy and server roles.
+- Agent jobs, steps and schedules: owner, category, last run outcome and duration, notifications; each step's type, database, command, on-success / on-failure actions and retries; each schedule as a sentence (*Every week on Monday, Friday at 02:30:00*). These read the msdb job tables, which needs sysadmin or SELECT on them.
 
 **Query windows**
 - Each tab has its own connection (its own SPID), like SSMS.
@@ -299,7 +300,7 @@ SQLKRAFT_TEST_SERVER=localhost,1433 SQLKRAFT_TEST_USER=sqlkraft_test SQLKRAFT_TE
 - **Messages are captured from tracing events.** tiberius doesn't expose PRINT output or row counts in its API. SQLKraft reads them from the driver's `tracing` events (`src/capture.rs`). A future tiberius release could change those events, and the Messages tab would then lose them.
 - **Encryption on older servers.** SQL Server 2012 and older often can't negotiate TLS 1.2. Use *Encrypt: Optional* for those servers.
 - **Row limit.** A result set keeps at most *Max rows per result* rows (View menu, default 1,000,000).
-- **Not yet implemented:** execution plans, Activity Monitor, and agent jobs.
+- **Not yet implemented:** execution plans, Activity Monitor, and creating, editing or running agent jobs.
 
 ## Settings
 
