@@ -41,6 +41,10 @@ impl SqlKraftApp {
                     Some(f) if f.contained_auth => explorer::Badge::Contained,
                     _ => explorer::Badge::None,
                 };
+                // The tree can load before the edition is known (on reconnect), so check each frame.
+                if server.facts.as_ref().is_some_and(|f| !explorer::agent_available(f.engine_edition)) {
+                    server.root.hide_agent();
+                }
                 if let ConnState::Failed(e) = &server.state {
                     ui.colored_label(Color32::from_rgb(220, 80, 80), e);
                 }
@@ -83,7 +87,12 @@ struct NodeCtx<'a> {
 fn node_name(node: &Node, server_name: &str) -> String {
     match &node.kind {
         NodeKind::Server => server_name.to_string(),
-        NodeKind::Column { name, .. } | NodeKind::Index { name, .. } | NodeKind::Login { name } => name.clone(),
+        NodeKind::Column { name, .. }
+        | NodeKind::Index { name, .. }
+        | NodeKind::Login { name }
+        | NodeKind::Job { name, .. }
+        | NodeKind::JobStep { name, .. }
+        | NodeKind::JobSchedule { name, .. } => name.clone(),
         _ => node.label.clone(),
     }
 }
@@ -258,6 +267,9 @@ fn node_menu(
             if let Some(n) = kind.object_name() {
                 item(ui, "Copy name", Action::CopyText(n));
             }
+        }
+        NodeKind::Job { name, .. } => {
+            item(ui, "Copy name", Action::CopyText(name.clone()));
         }
         _ => {}
     }
