@@ -123,6 +123,21 @@ Download `sqlkraft-vX.Y.Z-windows-x64.zip` from [Releases](https://github.com/am
 extract it, and run `sqlkraft.exe`. It is a single portable executable with no installer.
 The exe is not code-signed, so SmartScreen may warn the first time you run it.
 
+### Updates
+
+SQLKraft checks GitHub Releases for a newer version when it starts. If there is one, it
+downloads it in the background, checks it against the release's `SHA256SUMS`, and installs it
+when you close SQLKraft (or click **Restart now** in the menu bar). The next start runs the new
+version.
+
+**Help → Update Channel** picks which releases you get: **Stable** (the default), **Beta**
+(pre-releases too) or **Off**. **Help → Check for Updates** checks straight away, and works even
+with the channel off.
+
+The update is written next to `sqlkraft.exe`, so you need write access to that folder. It can't
+update a copy in a folder such as `C:\Program Files`; download new versions from Releases instead.
+Setting the environment variable `SQLKRAFT_NO_UPDATE=1` turns updates off entirely.
+
 ## Installing on macOS
 
 Download `SQLKraft-macos.zip` from [Releases](https://github.com/ammckenzie78/SQLKraft/releases).
@@ -154,12 +169,15 @@ use the binary inside the bundle: `/Applications/SQLKraft.app/Contents/MacOS/sql
    ```
 
 The [Release workflow](.github/workflows/release.yml) then:
-- builds the `.deb`s and tarballs for amd64 and arm64, a Windows x64 zip, and `SQLKraft-macos.zip`
+- builds the `.deb`s and tarballs for amd64 and arm64, a Windows x64 zip plus the bare
+  `sqlkraft-vX.Y.Z-windows-x64.exe` that the Windows updater downloads, and `SQLKraft-macos.zip`
   (a universal `SQLKraft.app`);
 - creates a GitHub Release with those files and their SHA256 checksums;
 - rebuilds the signed APT repository on GitHub Pages from the five most recent stable releases.
 
-A tag with a hyphen, such as `v0.2.0-rc1`, becomes a pre-release and is left out of the APT repository.
+A tag with a hyphen, such as `v0.3.0-beta.1`, becomes a pre-release: it is left out of the APT
+repository and only Windows users on the **Beta** update channel get it. Releases before the
+first one with this updater have no bare exe, so the updater skips them.
 
 ## Building
 

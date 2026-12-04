@@ -17,6 +17,7 @@ mod results;
 mod runner;
 mod scripts;
 mod shrink_dialog;
+mod updates;
 
 use std::time::{Duration, Instant};
 
@@ -125,11 +126,24 @@ pub struct SqlKraftApp {
     explorer_focused: bool,
     props: Option<PropsView>,
     designers: Vec<designer_view::TableDesigner>,
+    updater: crate::update::Updater,
+    /// Relaunch after installing the staged update on close.
+    restart_after_update: bool,
 }
 
 impl SqlKraftApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle) -> Self {
-        Self::with_settings(&cc.egui_ctx, rt, Settings::load())
+        let app = Self::with_settings(&cc.egui_ctx, rt, Settings::load());
+        // Only the real window checks for updates; tests build the app with `with_settings`.
+        crate::update::clean_up();
+        app.check_for_updates(false);
+        app
+    }
+
+    /// Looks for a newer release on the configured channel in the background.
+    fn check_for_updates(&self, manual: bool) {
+        let repaint = self.repaint.clone();
+        self.updater.check(self.settings.update_channel, manual, move || repaint());
     }
 
     /// The app on `ctx` with the given settings (tests pass settings with a temp `dir`), showing
@@ -167,6 +181,8 @@ impl SqlKraftApp {
             explorer_focused: false,
             props: None,
             designers: Vec::new(),
+            updater: Default::default(),
+            restart_after_update: false,
         };
         app.sync_claude_bridge();
         app.open_dialog(DialogPurpose::ObjectExplorer, info);
@@ -302,6 +318,9 @@ impl SqlKraftApp {
         self.pump_scripts();
         self.pump_designers();
         self.pump_claude();
+        if let Some(msg) = self.updater.take_report() {
+            self.toast(msg);
+        }
     }
 
     fn add_server(&mut self, info: ConnectionInfo, session: Session, facts: ServerFacts) {
@@ -561,7 +580,12 @@ impl SqlKraftApp {
                 if ui.button("Keyboard shortcuts / About").clicked() {
                     self.show_about = true;
                 }
+                if cfg!(windows) {
+                    ui.separator();
+                    self.update_menu(ui);
+                }
             });
+            self.update_indicator(ui);
         });
     }
 }
@@ -625,5 +649,12 @@ impl eframe::App for SqlKraftApp {
 
     fn on_exit(&mut self) {
         self.settings.save();
+        let installed = self.updater.apply_on_exit();
+        if self.restart_after_update {
+            // Relaunch even when installing failed, as the user asked for a restart.
+            if let Some(exe) = installed.or_else(|| std::env::current_exe().ok()) {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+        }
     }
 }
