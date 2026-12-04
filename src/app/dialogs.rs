@@ -29,6 +29,18 @@ pub(super) enum Prompt {
     UnfilteredWrite { tab: u64, text: String, line_offset: usize, found: Vec<UnfilteredWrite> },
 }
 
+/// Prompts were sized to their text and felt cramped: give them a floor, more margin and
+/// larger buttons.
+const PROMPT_MIN_WIDTH: f32 = 400.0;
+
+fn prompt_modal(id: &str, ctx: &egui::Context) -> egui::Modal {
+    egui::Modal::new(egui::Id::unique(id)).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20))
+}
+
+fn prompt_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(text).min_size(egui::vec2(96.0, 30.0)))
+}
+
 impl SqlKraftApp {
     pub(super) fn open_dialog(&mut self, purpose: DialogPurpose, info: ConnectionInfo) {
         let focus_password = info.auth.needs_password() && !info.user.is_empty();
@@ -246,17 +258,18 @@ impl SqlKraftApp {
             Prompt::UnfilteredWrite { .. } => return,
         };
         let is_quit = matches!(prompt, Prompt::Quit);
-        egui::Modal::new(egui::Id::unique("prompt")).show(ctx, |ui| {
+        prompt_modal("prompt", ctx).show(ctx, |ui| {
+            ui.set_min_width(PROMPT_MIN_WIDTH);
             ui.label(text);
-            ui.add_space(8.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
-                if !is_quit && ui.button("Save").clicked() {
+                if !is_quit && prompt_button(ui, "Save").clicked() {
                     choice = Some(Choice::Save);
                 }
-                if ui.button(if is_quit { "Quit without saving" } else { "Don't Save" }).clicked() {
+                if prompt_button(ui, if is_quit { "Quit without saving" } else { "Don't Save" }).clicked() {
                     choice = Some(Choice::Discard);
                 }
-                if ui.button("Cancel").clicked() {
+                if prompt_button(ui, "Cancel").clicked() {
                     choice = Some(Choice::Cancel);
                 }
             });
@@ -291,8 +304,9 @@ impl SqlKraftApp {
         let Some(Prompt::UnfilteredWrite { found, .. }) = &self.prompt else { return };
         const SHOWN: usize = 8;
         let (mut run, mut cancel) = (false, false);
-        let modal = egui::Modal::new(egui::Id::unique("unfiltered_write_prompt")).show(ctx, |ui| {
-            ui.set_max_width(520.0);
+        let modal = prompt_modal("unfiltered_write_prompt", ctx).show(ctx, |ui| {
+            ui.set_min_width(PROMPT_MIN_WIDTH);
+            ui.set_max_width(560.0);
             ui.heading("⚠ Change every row?");
             ui.add_space(4.0);
             let n = found.len();
@@ -310,10 +324,10 @@ impl SqlKraftApp {
             }
             ui.add_space(6.0);
             ui.small("Add a WHERE clause to limit it, or run it anyway if every row is meant.");
-            ui.add_space(8.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
-                run = ui.button("Execute Anyway").clicked();
-                cancel = ui.button("Cancel").clicked();
+                run = prompt_button(ui, "Execute Anyway").clicked();
+                cancel = prompt_button(ui, "Cancel").clicked();
             });
         });
         if cancel || modal.should_close() {
