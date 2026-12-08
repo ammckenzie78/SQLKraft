@@ -108,10 +108,17 @@ fn show_node(ui: &mut egui::Ui, node: &mut Node, ctx: &NodeCtx, actions: &mut Ve
         name: name.clone(),
         show,
     };
+    let painted = icons::is_painted(&node.kind);
     if node.is_leaf() {
         ui.horizontal(|ui| {
             ui.add_space(18.0);
-            let r = ui.selectable_label(is_selected, format!("{icon} {}", node.label));
+            let icon_r = painted.then(|| icons::show(ui, &node.kind, node.badge));
+            let label = if painted { node.label.clone() } else { format!("{icon} {}", node.label) };
+            let r = ui.selectable_label(is_selected, label);
+            let r = match icon_r {
+                Some(i) => r.union(i),
+                None => r,
+            };
             if r.clicked() || r.secondary_clicked() {
                 actions.push(select(false));
             }
@@ -136,7 +143,6 @@ fn show_node(ui: &mut egui::Ui, node: &mut Node, ctx: &NodeCtx, actions: &mut Ve
     }
     let kind = node.kind.clone();
     let badge = node.badge;
-    let painted = icons::is_painted(&kind);
     let label = if painted { node.label.clone() } else { format!("{icon} {}", node.label) };
     let select_action = select(false);
     let show_action = select(true);

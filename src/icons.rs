@@ -1,4 +1,5 @@
-//! Painted Object Explorer icons: server and database glyphs with SSMS-style corner badges.
+//! Painted Object Explorer icons: server, database, login, job and schedule glyphs with
+//! SSMS-style corner badges.
 //!
 //! Font glyphs can't carry an overlay, so these are drawn with the painter on a 16×16 grid
 //! and scaled to the row height.
@@ -11,10 +12,18 @@ const OFFLINE: Color32 = Color32::from_rgb(0xE2, 0x4B, 0x4A);
 const RESTORING: Color32 = Color32::from_rgb(0x37, 0x8A, 0xDD);
 const WARNING: Color32 = Color32::from_rgb(0xD9, 0x8E, 0x1A);
 const CONTAINED: Color32 = Color32::from_rgb(0x1D, 0x9E, 0x75);
+const DISABLED: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
 
 /// Whether `kind` gets a painted icon (the rest keep their text glyph).
 pub fn is_painted(kind: &NodeKind) -> bool {
-    matches!(kind, NodeKind::Server | NodeKind::Database { .. })
+    matches!(
+        kind,
+        NodeKind::Server
+            | NodeKind::Database { .. }
+            | NodeKind::Login { .. }
+            | NodeKind::Job { .. }
+            | NodeKind::JobSchedule { .. }
+    )
 }
 
 /// Hover text explaining a badge on this kind of node.
@@ -26,6 +35,7 @@ pub fn badge_tooltip(kind: &NodeKind, badge: Badge) -> Option<&'static str> {
         (_, Badge::Offline) => "Offline",
         (_, Badge::Restoring) => "Restoring",
         (_, Badge::Warning) => "Not available (suspect, emergency or recovering)",
+        (_, Badge::Disabled) => "Disabled",
     })
 }
 
@@ -46,7 +56,11 @@ fn paint(ui: &Ui, rect: Rect, kind: &NodeKind, badge: Badge) {
     let painter = ui.painter_at(rect.expand(1.0));
     let u = rect.width() / 16.0;
     let p = |x: f32, y: f32| rect.min + vec2(x * u, y * u);
-    let ink = ui.visuals().text_color();
+    // A disabled object's glyph is faded as well as badged, so it reads as off at a glance.
+    let ink = match badge {
+        Badge::Disabled => ui.visuals().text_color().gamma_multiply(0.4),
+        _ => ui.visuals().text_color(),
+    };
     let stroke = Stroke::new((1.2 * u).max(1.0), ink);
 
     match kind {
@@ -56,6 +70,34 @@ fn paint(ui: &Ui, rect: Rect, kind: &NodeKind, badge: Badge) {
             painter.line_segment([p(5.0, 5.0), p(11.0, 5.0)], stroke);
             painter.line_segment([p(5.0, 8.0), p(11.0, 8.0)], stroke);
             painter.circle_filled(p(10.5, 11.5), 0.9 * u, ink);
+        }
+        NodeKind::Login { .. } => {
+            // Head and shoulders.
+            painter.circle_stroke(p(8.0, 5.0), 2.8 * u, stroke);
+            painter.add(Shape::line(ellipse(p(8.0, 14.5), 5.5 * u, 5.0 * u, 180.0, 360.0), stroke));
+            painter.line_segment([p(2.5, 14.5), p(13.5, 14.5)], stroke);
+        }
+        NodeKind::Job { .. } => {
+            // Clipboard with a list.
+            let board = Rect::from_min_max(p(3.0, 2.5), p(13.0, 14.5));
+            painter.rect_stroke(board, 1.0 * u, stroke, egui::StrokeKind::Middle);
+            painter.rect_filled(Rect::from_min_max(p(5.5, 1.2), p(10.5, 3.8)), 0.6 * u, ink);
+            for y in [6.5, 9.0, 11.5] {
+                painter.line_segment([p(5.5, y), p(10.5, y)], stroke);
+            }
+        }
+        NodeKind::JobSchedule { .. } => {
+            // Calendar page: binding rings, header rule, a grid of days.
+            let page = Rect::from_min_max(p(2.5, 3.0), p(13.5, 14.5));
+            painter.rect_stroke(page, 1.0 * u, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(2.5, 6.0), p(13.5, 6.0)], stroke);
+            painter.line_segment([p(5.5, 1.5), p(5.5, 4.5)], stroke);
+            painter.line_segment([p(10.5, 1.5), p(10.5, 4.5)], stroke);
+            for y in [8.8, 11.8] {
+                for x in [5.5, 8.0, 10.5] {
+                    painter.circle_filled(p(x, y), 0.8 * u, ink);
+                }
+            }
         }
         _ => {
             // Cylinder: top ellipse, sides, bottom rim, and a faint middle band.
@@ -81,6 +123,7 @@ fn paint_badge(painter: &egui::Painter, bg: Color32, u: f32, c: Pos2, badge: Bad
         Badge::Restoring => RESTORING,
         Badge::Warning => WARNING,
         Badge::Contained => CONTAINED,
+        Badge::Disabled => DISABLED,
     };
     // A ring of background colour separates the badge from the glyph underneath.
     painter.circle_filled(c, 4.8 * u, bg);
@@ -107,6 +150,11 @@ fn paint_badge(painter: &egui::Painter, bg: Color32, u: f32, c: Pos2, badge: Bad
             // A box: the database carries its own users and settings.
             let r = Rect::from_center_size(c, Vec2::splat(3.6 * u));
             painter.rect_stroke(r, 0.6 * u, w, egui::StrokeKind::Middle);
+        }
+        Badge::Disabled => {
+            // No-entry bar.
+            let bar = Stroke::new((1.4 * u).max(1.0), Color32::WHITE);
+            painter.line_segment([at(-2.2, 0.0), at(2.2, 0.0)], bar);
         }
         Badge::None => {}
     }

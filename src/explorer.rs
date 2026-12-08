@@ -51,9 +51,9 @@ impl NodeKind {
             NodeKind::Function { .. } => "ƒ",
             NodeKind::Job { .. } => "📋",
             NodeKind::JobSchedule { .. } => "📅",
+            NodeKind::Login { .. } => "👤",
             NodeKind::Column { .. }
             | NodeKind::Index { .. }
-            | NodeKind::Login { .. }
             | NodeKind::JobStep { .. }
             | NodeKind::Leaf => "•",
             _ => "📁",
@@ -127,6 +127,8 @@ pub enum Badge {
     Warning,
     /// Database has partial containment; on a server, contained database authentication is on.
     Contained,
+    /// Login, Agent job or job schedule is disabled.
+    Disabled,
 }
 
 impl Badge {
@@ -163,6 +165,14 @@ impl Node {
             Children::NotLoaded
         };
         Self { label: label.into(), kind, children, id: next_id(), badge: Badge::None }
+    }
+
+    /// Marks a login, job or schedule as disabled: shown by the icon, not the label.
+    fn disabled_if(mut self, disabled: bool) -> Self {
+        if disabled {
+            self.badge = Badge::Disabled;
+        }
+        self
     }
 
     fn folder(label: &str, kind: NodeKind) -> Self {
@@ -297,7 +307,7 @@ fn children_query(kind: &NodeKind) -> Option<String> {
             "SELECT name, 1, state_desc, containment FROM sys.databases WHERE database_id <= 4 ORDER BY name".into()
         }
         NodeKind::LoginsFolder => {
-            "SELECT name, type_desc FROM sys.server_principals \
+            "SELECT name, type_desc, is_disabled FROM sys.server_principals \
              WHERE type IN ('S','U','G','E','X') ORDER BY name"
                 .into()
         }
@@ -373,14 +383,16 @@ fn build_children(kind: &NodeKind, rows: Vec<Vec<Cell>>) -> Vec<Node> {
         NodeKind::SystemDatabasesFolder => rows.iter().map(|r| database_node(r)).collect(),
         NodeKind::LoginsFolder => rows
             .iter()
-            .map(|r| Node::new(format!("{} ({})", s(r, 0), s(r, 1).to_lowercase().replace('_', " ")), NodeKind::Login { name: s(r, 0) }))
+            .map(|r| {
+                let label = format!("{} ({})", s(r, 0), s(r, 1).to_lowercase().replace('_', " "));
+                Node::new(label, NodeKind::Login { name: s(r, 0) }).disabled_if(s(r, 2) == "1")
+            })
             .collect(),
         NodeKind::JobsFolder => rows
             .iter()
             .map(|r| {
                 let name = s(r, 1);
-                let label = if s(r, 2) == "0" { format!("{name} (disabled)") } else { name.clone() };
-                Node::new(label, NodeKind::Job { job_id: s(r, 0), name })
+                Node::new(name.clone(), NodeKind::Job { job_id: s(r, 0), name }).disabled_if(s(r, 2) == "0")
             })
             .collect(),
         NodeKind::JobStepsFolder { job_id } => rows
@@ -397,8 +409,8 @@ fn build_children(kind: &NodeKind, rows: Vec<Vec<Cell>>) -> Vec<Node> {
             .filter_map(|r| {
                 let schedule_id = s(r, 0).parse().ok()?;
                 let name = s(r, 1);
-                let label = if s(r, 2) == "0" { format!("{name} (disabled)") } else { name.clone() };
-                Some(Node::new(label, NodeKind::JobSchedule { job_id: job_id.clone(), schedule_id, name }))
+                let kind = NodeKind::JobSchedule { job_id: job_id.clone(), schedule_id, name: name.clone() };
+                Some(Node::new(name, kind).disabled_if(s(r, 2) == "0"))
             })
             .collect(),
         NodeKind::TablesFolder { db } => objects(&rows, |schema, name| NodeKind::Table {
@@ -689,7 +701,9 @@ mod tests {
         let c = |v: &[&str]| -> Vec<Cell> { v.iter().map(|x| Some(x.to_string())).collect() };
         let jobs = build_children(&NodeKind::JobsFolder, vec![c(&["A-1", "Backup", "1"]), c(&["B-2", "Old", "0"])]);
         let labels: Vec<_> = jobs.iter().map(|n| n.label.as_str()).collect();
-        assert_eq!(labels, ["Backup", "Old (disabled)"]);
+        assert_eq!(labels, ["Backup", "Old"]);
+        assert_eq!(jobs[0].badge, Badge::None);
+        assert_eq!(jobs[1].badge, Badge::Disabled);
         assert_eq!(jobs[1].kind, NodeKind::Job { job_id: "B-2".into(), name: "Old".into() });
 
         let steps = build_children(
@@ -700,6 +714,24 @@ mod tests {
         assert_eq!(steps[1].label, "2. Copy (Operating system (CmdExec))");
         assert_eq!(steps[1].kind, NodeKind::JobStep { job_id: "A-1".into(), step_id: 2, name: "Copy".into() });
         assert!(steps[0].is_leaf());
+    }
+
+    #[test]
+    fn disabled_logins_and_schedules() {
+        let c = |v: &[&str]| -> Vec<Cell> { v.iter().map(|x| Some(x.to_string())).collect() };
+        let logins = build_children(
+            &NodeKind::LoginsFolder,
+            vec![c(&["sa", "SQL_LOGIN", "1"]), c(&["app", "SQL_LOGIN", "0"])],
+        );
+        assert_eq!(logins[0].label, "sa (sql login)");
+        assert_eq!((logins[0].badge, logins[1].badge), (Badge::Disabled, Badge::None));
+
+        let schedules = build_children(
+            &NodeKind::JobSchedulesFolder { job_id: "A-1".into() },
+            vec![c(&["7", "Nightly", "0"])],
+        );
+        assert_eq!(schedules[0].label, "Nightly");
+        assert_eq!(schedules[0].badge, Badge::Disabled);
     }
 
     #[test]
