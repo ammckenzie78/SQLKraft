@@ -12,7 +12,8 @@ const OFFLINE: Color32 = Color32::from_rgb(0xE2, 0x4B, 0x4A);
 const RESTORING: Color32 = Color32::from_rgb(0x37, 0x8A, 0xDD);
 const WARNING: Color32 = Color32::from_rgb(0xD9, 0x8E, 0x1A);
 const CONTAINED: Color32 = Color32::from_rgb(0x1D, 0x9E, 0x75);
-const DISABLED: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
+/// Red like SSMS's disabled marker; the white bar, not the colour, tells it from Offline.
+const DISABLED: Color32 = OFFLINE;
 
 /// Whether `kind` gets a painted icon (the rest keep their text glyph).
 pub fn is_painted(kind: &NodeKind) -> bool {
