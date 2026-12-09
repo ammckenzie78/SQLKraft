@@ -5,6 +5,7 @@ use eframe::egui::{self, Color32, Key};
 use super::query_tab::apply_tab_event;
 use super::{SqlKraftApp, server_entry};
 use crate::db::{AuthKind, ConnectionInfo, Encrypt, Event, Session};
+use crate::explorer::NameMatch;
 use crate::safety::UnfilteredWrite;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -27,6 +28,18 @@ pub(super) enum Prompt {
     Quit,
     /// The query in tab `tab` changes whole tables; run `text` only if the user says so.
     UnfilteredWrite { tab: u64, text: String, line_offset: usize, found: Vec<UnfilteredWrite> },
+}
+
+/// Prompts were sized to their text and felt cramped: give them a floor, more margin and
+/// larger buttons.
+const PROMPT_MIN_WIDTH: f32 = 400.0;
+
+fn prompt_modal(id: &str, ctx: &egui::Context) -> egui::Modal {
+    egui::Modal::new(egui::Id::unique(id)).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20))
+}
+
+fn prompt_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(text).min_size(egui::vec2(96.0, 30.0)))
 }
 
 impl SqlKraftApp {
@@ -246,17 +259,18 @@ impl SqlKraftApp {
             Prompt::UnfilteredWrite { .. } => return,
         };
         let is_quit = matches!(prompt, Prompt::Quit);
-        egui::Modal::new(egui::Id::unique("prompt")).show(ctx, |ui| {
+        prompt_modal("prompt", ctx).show(ctx, |ui| {
+            ui.set_min_width(PROMPT_MIN_WIDTH);
             ui.label(text);
-            ui.add_space(8.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
-                if !is_quit && ui.button("Save").clicked() {
+                if !is_quit && prompt_button(ui, "Save").clicked() {
                     choice = Some(Choice::Save);
                 }
-                if ui.button(if is_quit { "Quit without saving" } else { "Don't Save" }).clicked() {
+                if prompt_button(ui, if is_quit { "Quit without saving" } else { "Don't Save" }).clicked() {
                     choice = Some(Choice::Discard);
                 }
-                if ui.button("Cancel").clicked() {
+                if prompt_button(ui, "Cancel").clicked() {
                     choice = Some(Choice::Cancel);
                 }
             });
@@ -291,8 +305,9 @@ impl SqlKraftApp {
         let Some(Prompt::UnfilteredWrite { found, .. }) = &self.prompt else { return };
         const SHOWN: usize = 8;
         let (mut run, mut cancel) = (false, false);
-        let modal = egui::Modal::new(egui::Id::unique("unfiltered_write_prompt")).show(ctx, |ui| {
-            ui.set_max_width(520.0);
+        let modal = prompt_modal("unfiltered_write_prompt", ctx).show(ctx, |ui| {
+            ui.set_min_width(PROMPT_MIN_WIDTH);
+            ui.set_max_width(560.0);
             ui.heading("⚠ Change every row?");
             ui.add_space(4.0);
             let n = found.len();
@@ -310,10 +325,10 @@ impl SqlKraftApp {
             }
             ui.add_space(6.0);
             ui.small("Add a WHERE clause to limit it, or run it anyway if every row is meant.");
-            ui.add_space(8.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
-                run = ui.button("Execute Anyway").clicked();
-                cancel = ui.button("Cancel").clicked();
+                run = prompt_button(ui, "Execute Anyway").clicked();
+                cancel = prompt_button(ui, "Cancel").clicked();
             });
         });
         if cancel || modal.should_close() {
@@ -323,6 +338,58 @@ impl SqlKraftApp {
             && let Some(i) = self.tab_index(tab)
         {
             self.run_text(i, &text, line_offset);
+        }
+    }
+
+    /// Filter Settings for a server's Databases folder. Changes apply (and save) as you edit.
+    pub(super) fn db_filter_dialog(&mut self, ctx: &egui::Context) {
+        let Some(server) = self.db_filter_window.clone() else { return };
+        let key = server.to_lowercase();
+        let mut f = self.settings.db_filters.get(&key).cloned().unwrap_or_default();
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new(format!("Filter Databases - {server}"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                egui::Grid::new("db_filter").num_columns(3).spacing([8.0, 8.0]).show(ui, |ui| {
+                    ui.label("Name");
+                    egui::ComboBox::from_id_salt("db_filter_match")
+                        .selected_text(match f.name_match {
+                            NameMatch::Contains => "Contains",
+                            NameMatch::DoesNotContain => "Does not contain",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut f.name_match, NameMatch::Contains, "Contains");
+                            ui.selectable_value(&mut f.name_match, NameMatch::DoesNotContain, "Does not contain");
+                        });
+                    ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(200.0));
+                    ui.end_row();
+                });
+                ui.checkbox(&mut f.hide_read_only, "Hide read-only databases");
+                ui.add_space(4.0);
+                ui.weak("System databases are always shown. Names match ignoring case.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    if ui.button("Clear").clicked() {
+                        f = Default::default();
+                    }
+                });
+            });
+        if self.settings.db_filters.get(&key).cloned().unwrap_or_default() != f {
+            if f.is_active() {
+                self.settings.db_filters.insert(key, f);
+            } else {
+                self.settings.db_filters.remove(&key);
+            }
+            self.settings.save();
+        }
+        if !open || close {
+            self.db_filter_window = None;
         }
     }
 

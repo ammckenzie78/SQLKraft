@@ -4,6 +4,7 @@ name: Release
 #   1. build .deb packages for amd64 and arm64, a Windows x64 zip (plus the bare exe that the
 #      Windows build's updater downloads) and a universal macOS app zip
 #   2. create a GitHub Release with the packages, plain binaries and Windows/macOS zips attached
+#      (the macOS zip is left out if build-macos fails or gets no runner; the rest still ships)
 #   3. rebuild the signed APT repository on GitHub Pages from the latest releases
 #
 # The APT step needs a repository secret APT_GPG_PRIVATE_KEY (ASCII-armoured private key)
@@ -159,6 +160,13 @@ jobs:
   release:
     name: GitHub Release
     needs: [build, build-windows, build-macos]
+    # The macOS zip is optional: hosted macOS runners are sometimes unavailable for long
+    # stretches, and a Linux/Windows release should not wait on them. If build-macos fails or
+    # is never picked up by a runner, the release goes out without SQLKraft-macos.zip.
+    if: >-
+      always()
+      && needs.build.result == 'success'
+      && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write

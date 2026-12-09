@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::db::ConnectionInfo;
+use crate::explorer::DbFilter;
 use crate::scripting::ScriptTarget;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +44,8 @@ pub struct Settings {
     pub confirm_unfiltered_writes: bool,
     /// Which releases the Windows build checks for on startup and installs on close.
     pub update_channel: crate::update::UpdateChannel,
+    /// Object Explorer's Databases filter, per server name (lower case).
+    pub db_filters: std::collections::BTreeMap<String, DbFilter>,
 }
 
 impl Default for Settings {
@@ -63,6 +66,7 @@ impl Default for Settings {
             show_properties: false,
             confirm_unfiltered_writes: true,
             update_channel: Default::default(),
+            db_filters: Default::default(),
         }
     }
 }
@@ -128,6 +132,11 @@ impl Settings {
         list.insert(0, folder.to_string());
         list.truncate(8);
         self.save();
+    }
+
+    /// The Databases filter for a server; inactive when none is saved.
+    pub fn db_filter(&self, server: &str) -> Option<&DbFilter> {
+        self.db_filters.get(&server.to_lowercase()).filter(|f| f.is_active())
     }
 
     pub fn folders_for(&self, server: &str) -> Vec<String> {
