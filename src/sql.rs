@@ -303,9 +303,230 @@ pub const FUNCTIONS: &[&str] = &[
     "TRY_CAST", "TRY_CONVERT", "UPPER",
 ];
 
+/// How much of a script [`summarize`] looks at.
+pub const SUMMARY_SCAN_BYTES: usize = 4096;
+
+/// A few words saying what a script is about, for a query tab's label: a leading `--` comment
+/// if the script starts with one, else its first statement that reads or changes something
+/// (`SELECT Orders`, `UPDATE Customers`, `EXEC usp_Load`, `CREATE PROCEDURE usp_X`), else its
+/// first line. Only the first [`SUMMARY_SCAN_BYTES`] are read. `None` for a blank script.
+pub fn summarize(text: &str) -> Option<String> {
+    const MAX_CHARS: usize = 40;
+    let mut end = text.len().min(SUMMARY_SCAN_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &text[..end];
+    let toks: Vec<(Tok, &str)> = tokenize(text).into_iter().map(|(t, r)| (t, &text[r])).collect();
+
+    // A script that starts with a comment is usually titled by it.
+    if let Some((Tok::Comment, c)) = toks.iter().find(|(t, _)| *t != Tok::Whitespace) {
+        let line = c
+            .lines()
+            .map(|l| l.trim_start_matches(['-', '/', '*', ' ', '\t']).trim_end_matches(['-', '/', '*', ' ', '\t', '\r']))
+            .find(|l| l.chars().any(char::is_alphanumeric));
+        if let Some(line) = line {
+            return Some(clip(line, MAX_CHARS));
+        }
+    }
+
+    let sig: Vec<(Tok, &str)> = toks.into_iter().filter(|(t, _)| !matches!(t, Tok::Whitespace | Tok::Comment)).collect();
+    let is = |i: usize, w: &str| sig.get(i).is_some_and(|(_, s)| s.eq_ignore_ascii_case(w));
+    // A (possibly dotted, bracketed) object name starting at `i`, without a `dbo.` prefix.
+    let name_at = |mut i: usize| -> Option<String> {
+        let mut parts = Vec::new();
+        loop {
+            let (t, s) = sig.get(i)?;
+            if !matches!(t, Tok::Identifier | Tok::Keyword | Tok::Function) && !s.starts_with('#') {
+                break;
+            }
+            parts.push(s.trim_start_matches(['[', '"']).trim_end_matches([']', '"']).to_string());
+            if sig.get(i + 1).is_some_and(|(_, s)| *s == ".") {
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        if parts.len() > 1 && parts[parts.len() - 2].eq_ignore_ascii_case("dbo") {
+            parts.remove(parts.len() - 2);
+        }
+        (!parts.is_empty()).then(|| parts.join("."))
+    };
+
+    for (i, (t, word)) in sig.iter().enumerate() {
+        if *t != Tok::Keyword {
+            continue;
+        }
+        let verb = word.to_ascii_uppercase();
+        let what = match verb.as_str() {
+            "SELECT" => {
+                // The first FROM, at any depth: for a summary the main table is a fair guess.
+                let from = (i + 1..sig.len()).find(|&j| is(j, "FROM"));
+                match from.and_then(|j| name_at(j + 1)) {
+                    Some(n) => n,
+                    None => sig.get(i + 1).map(|(_, s)| s.to_string()).unwrap_or_default(),
+                }
+            }
+            "INSERT" | "MERGE" | "DELETE" => {
+                let j = if is(i + 1, "INTO") || is(i + 1, "FROM") || is(i + 1, "TOP") { i + 2 } else { i + 1 };
+                // DELETE TOP (n) FROM t
+                let j = if is(i + 1, "TOP") { (j..sig.len()).find(|&k| is(k, "FROM")).map_or(j, |k| k + 1) } else { j };
+                name_at(j).unwrap_or_default()
+            }
+            "UPDATE" => name_at(i + 1).unwrap_or_default(),
+            "EXEC" | "EXECUTE" => {
+                // EXEC @rc = dbo.usp_X
+                let j = if sig.get(i + 1).is_some_and(|(t, _)| *t == Tok::Variable) && is(i + 2, "=") { i + 3 } else { i + 1 };
+                match sig.get(j) {
+                    Some((Tok::Operator, "(")) => "(dynamic SQL)".into(),
+                    Some((Tok::Variable, v)) => v.to_string(),
+                    _ => name_at(j).unwrap_or_default(),
+                }
+            }
+            "TRUNCATE" => name_at(if is(i + 1, "TABLE") { i + 2 } else { i + 1 }).unwrap_or_default(),
+            "CREATE" | "ALTER" | "DROP" => {
+                let mut j = i + 1;
+                if is(j, "OR") && is(j + 1, "ALTER") {
+                    j += 2;
+                }
+                // The object type: PROCEDURE, TABLE, NONCLUSTERED INDEX, ...
+                let mut kind = Vec::new();
+                while let Some((Tok::Keyword, s)) = sig.get(j) {
+                    if kind.len() == 3 || s.eq_ignore_ascii_case("IF") {
+                        break;
+                    }
+                    kind.push(s.to_ascii_uppercase());
+                    j += 1;
+                }
+                if is(j, "IF") && is(j + 1, "EXISTS") {
+                    j += 2;
+                }
+                let kind = kind.join(" ").replace("PROC ", "PROCEDURE ");
+                let kind = if kind == "PROC" { "PROCEDURE".to_string() } else { kind };
+                let name = name_at(j).unwrap_or_default();
+                format!("{kind} {name}").trim().to_string()
+            }
+            _ => continue,
+        };
+        return Some(clip(format!("{verb} {what}").trim(), MAX_CHARS));
+    }
+    text.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| clip(l, MAX_CHARS))
+}
+
+fn clip(s: &str, max: usize) -> String {
+    let s = s.trim();
+    match s.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", s[..at].trim_end()),
+        None => s.to_string(),
+    }
+}
+
+/// Byte ranges of the non-overlapping occurrences of `needle` in `hay`, for Find. `whole_word`
+/// only keeps those not touching a letter, digit or `_` on either side.
+pub fn find_all(hay: &str, needle: &str, match_case: bool, whole_word: bool) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let bounded = |r: &std::ops::Range<usize>| {
+        !whole_word || (!word(hay[..r.start].chars().next_back()) && !word(hay[r.end..].chars().next()))
+    };
+    if match_case {
+        out.extend(hay.match_indices(needle).map(|(i, m)| i..i + m.len()).filter(&bounded));
+    } else if needle.is_ascii() {
+        // An ASCII needle only matches ASCII bytes, so every match starts on a char boundary.
+        let (h, n) = (hay.as_bytes(), needle.as_bytes());
+        let mut i = 0;
+        while i + n.len() <= h.len() {
+            if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                let r = i..i + n.len();
+                if bounded(&r) {
+                    out.push(r);
+                    i += n.len();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    } else {
+        let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+        let n: Vec<char> = needle.chars().map(lower).collect();
+        let mut starts = hay.char_indices();
+        while let Some((i, _)) = starts.next() {
+            let mut end = i;
+            let mut chars = hay[i..].chars();
+            let matched = n.iter().all(|&want| match chars.next() {
+                Some(c) if lower(c) == want => {
+                    end += c.len_utf8();
+                    true
+                }
+                _ => false,
+            });
+            if matched && bounded(&(i..end)) {
+                out.push(i..end);
+                // Skip past the match.
+                while starts.as_str().len() > hay.len() - end {
+                    starts.next();
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries() {
+        let s = |t: &str| summarize(t);
+        assert_eq!(s(""), None);
+        assert_eq!(s("  \n\n"), None);
+        assert_eq!(s("SELECT * FROM dbo.Orders o JOIN Customers c ON 1=1").as_deref(), Some("SELECT Orders"));
+        assert_eq!(s("select top 10 * from [Sales].[Order Lines]").as_deref(), Some("SELECT Sales.Order Lines"));
+        assert_eq!(s("SELECT @@VERSION").as_deref(), Some("SELECT @@VERSION"));
+        assert_eq!(s("USE [Shop];\nGO\nSET NOCOUNT ON;\nUPDATE dbo.Customers SET x = 1").as_deref(), Some("UPDATE Customers"));
+        assert_eq!(s("DECLARE @n int = 1;\nDELETE FROM #work WHERE id = @n").as_deref(), Some("DELETE #work"));
+        assert_eq!(s("DELETE TOP (100) FROM dbo.Log").as_deref(), Some("DELETE Log"));
+        assert_eq!(s("INSERT INTO audit.Events (a) VALUES (1)").as_deref(), Some("INSERT audit.Events"));
+        assert_eq!(s("EXEC @rc = dbo.usp_Load @x = 1").as_deref(), Some("EXEC usp_Load"));
+        assert_eq!(s("exec ('select 1')").as_deref(), Some("EXEC (dynamic SQL)"));
+        assert_eq!(s("CREATE OR ALTER PROC dbo.usp_X AS SELECT 1").as_deref(), Some("CREATE PROCEDURE usp_X"));
+        assert_eq!(s("CREATE NONCLUSTERED INDEX IX_A ON dbo.T (a)").as_deref(), Some("CREATE NONCLUSTERED INDEX IX_A"));
+        assert_eq!(s("DROP TABLE IF EXISTS dbo.Tmp").as_deref(), Some("DROP TABLE Tmp"));
+        assert_eq!(s("TRUNCATE TABLE stage.Rows").as_deref(), Some("TRUNCATE stage.Rows"));
+        assert_eq!(s("WITH x AS (SELECT 1 a) SELECT a FROM x").as_deref(), Some("SELECT x"));
+        // A leading comment titles the script; decorative rulers are skipped.
+        assert_eq!(s("-- Month-end reconciliation\nSELECT 1").as_deref(), Some("Month-end reconciliation"));
+        assert_eq!(s("/*********\n * Fix dupes in Orders\n *********/\nDELETE x").as_deref(), Some("Fix dupes in Orders"));
+        assert_eq!(s("--------\nSELECT 1 FROM t").as_deref(), Some("SELECT t"));
+        // Nothing recognisable: the first line.
+        assert_eq!(s("\n  PRINT 'hello'\n").as_deref(), Some("PRINT 'hello'"));
+        let long = format!("-- {}", "x".repeat(100));
+        assert_eq!(s(&long).unwrap().chars().count(), 41);
+        // Only the start of a big script is read, and a char boundary is respected.
+        let big = format!("{}SELECT 1 FROM t", "é".repeat(SUMMARY_SCAN_BYTES));
+        assert!(s(&big).is_some());
+    }
+
+    #[test]
+    fn find() {
+        assert_eq!(find_all("Select a, b FROM t select", "select", false, false), vec![0..6, 19..25]);
+        assert_eq!(find_all("Select a, b FROM t select", "select", true, false), vec![19..25]);
+        assert_eq!(find_all("aaaa", "aa", true, false), vec![0..2, 2..4]);
+        assert_eq!(find_all("aaaa", "AA", false, false), vec![0..2, 2..4]);
+        assert_eq!(find_all("id, user_id, id2, [id]", "id", false, true), vec![0..2, 19..21]);
+        assert_eq!(find_all("x", "", false, false), Vec::<std::ops::Range<usize>>::new());
+        // Non-ASCII, case-insensitive, and byte ranges stay on char boundaries.
+        let hay = "café CAFÉ Café";
+        let found = find_all(hay, "CAFÉ", false, false);
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|r| hay.is_char_boundary(r.start) && hay.is_char_boundary(r.end)));
+        assert_eq!(&hay[found[1].clone()], "CAFÉ");
+        assert_eq!(find_all("ééé", "é", false, true), Vec::<std::ops::Range<usize>>::new());
+    }
 
     #[test]
     fn word_lists_sorted() {

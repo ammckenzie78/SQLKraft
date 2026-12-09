@@ -14,7 +14,9 @@ SQLKraft gives you access to the SQL Server connections the user has open in SQL
 Start with list_connections, then list_databases / list_objects / describe_object to learn the \
 schema before writing queries. run_query is read-only unless the user allowed writes for that \
 connection; results are capped at max_rows. Prefer open_query_tab to hand the user a script \
-to review and run themselves, especially for anything that changes data or schema. \
+to review and run themselves, especially for anything that changes data or schema; for a \
+script too long for one call, open the tab with the first part and add the rest with \
+append_to_tab. \
 get_active_query returns what the user is editing in SQLKraft right now.";
 
 const DEFAULT_ROWS: usize = 200;
@@ -122,13 +124,17 @@ pub fn definitions() -> Value {
         {
             "name": "open_query_tab",
             "title": "Open query tab",
-            "description": "Opens a new query tab in the SQLKraft window with this script, for the user to review and run. Nothing is executed.",
+            "description": "Opens a new query tab in the SQLKraft window with this script, for the user to review and run, and returns the tab's id. Nothing is executed. To build a script too long for one call, open the tab with the first part, then call again with append_to_tab set to that id for each further part.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "connection": { "type": "string", "description": "Connection for the tab (optional)." },
-                    "database": { "type": "string" },
-                    "sql": { "type": "string" }
+                    "connection": { "type": "string", "description": "Connection for a new tab (optional)." },
+                    "database": { "type": "string", "description": "Database for a new tab (optional)." },
+                    "sql": { "type": "string", "description": "The script, or with append_to_tab the next part of it. Parts are joined exactly as given: end each part with a line break." },
+                    "append_to_tab": {
+                        "type": "integer",
+                        "description": "Add `sql` to the end of this tab instead of opening a new one: an id an earlier open_query_tab call returned. Only tabs opened through open_query_tab, and still open, can be added to. Not with connection or database."
+                    }
                 },
                 "required": ["sql"], "additionalProperties": false
             },
@@ -162,11 +168,7 @@ pub fn call(backend: &mut dyn Backend, name: &str, args: &Value) -> Result<Strin
             Some(q) => to_json(&q),
             None => "No query tab is open.".to_string(),
         }),
-        "open_query_tab" => (|| {
-            let sql = arg(args, "sql")?;
-            backend.open_query_tab(opt(args, "connection"), opt(args, "database"), sql)?;
-            Ok("Opened a new query tab in SQLKraft. Nothing was run.".to_string())
-        })(),
+        "open_query_tab" => open_query_tab(backend, args),
         _ => return Err(CallError::UnknownTool),
     };
     backend.log(name, &match &out {
@@ -174,6 +176,30 @@ pub fn call(backend: &mut dyn Backend, name: &str, args: &Value) -> Result<Strin
         Err(e) => format!("{summary} (failed: {e})"),
     });
     Ok(out?)
+}
+
+fn open_query_tab(backend: &mut dyn Backend, args: &Value) -> anyhow::Result<String> {
+    let sql = arg(args, "sql")?;
+    let append_to = match args.get("append_to_tab") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                .ok_or_else(|| anyhow!("`append_to_tab` must be a tab id from an earlier open_query_tab call"))?,
+        ),
+    };
+    if append_to.is_some() && (opt(args, "connection").is_some() || opt(args, "database").is_some()) {
+        bail!("`connection` and `database` only apply when opening a new tab; leave them out with `append_to_tab`");
+    }
+    let tab = backend.open_query_tab(opt(args, "connection"), opt(args, "database"), sql, append_to)?;
+    let lines = format!("{} line{}", tab.lines, if tab.lines == 1 { "" } else { "s" });
+    Ok(match append_to {
+        Some(_) => format!("Added to query tab {}; it now has {lines}. Nothing was run.", tab.id),
+        None => format!(
+            "Opened query tab {} in SQLKraft ({lines}). Nothing was run. To add more to it, call open_query_tab with append_to_tab: {}.",
+            tab.id, tab.id
+        ),
+    })
 }
 
 fn one_line(s: &str) -> String {
@@ -499,6 +525,64 @@ mod tests {
         assert_eq!(name_parts("[a.b].c"), ["a.b", "c"]);
         assert_eq!(name_parts("[Odd]]Name]"), ["Odd]Name"]);
         assert_eq!(name_parts("Customers"), ["Customers"]);
+    }
+
+    /// Records what `open_query_tab` asked of the backend.
+    #[derive(Default)]
+    struct TabsOnly {
+        calls: Vec<(Option<String>, String, Option<u64>)>,
+    }
+
+    impl Backend for TabsOnly {
+        fn connections(&mut self) -> Vec<crate::mcp::ConnectionSummary> {
+            Vec::new()
+        }
+        fn fetch(&mut self, _: &str, _: &str) -> anyhow::Result<Vec<Vec<Cell>>> {
+            bail!("no")
+        }
+        fn execute(&mut self, _: &str, _: Option<&str>, _: Vec<crate::sql::Batch>, _: usize) -> anyhow::Result<crate::mcp::ExecOutput> {
+            bail!("no")
+        }
+        fn writes_allowed(&self, _: &str) -> bool {
+            false
+        }
+        fn server_version(&mut self, _: &str) -> (String, i32) {
+            (String::new(), 0)
+        }
+        fn open_query_tab(
+            &mut self,
+            connection: Option<&str>,
+            _: Option<&str>,
+            sql: &str,
+            append_to: Option<u64>,
+        ) -> anyhow::Result<crate::mcp::OpenedTab> {
+            self.calls.push((connection.map(String::from), sql.to_string(), append_to));
+            Ok(crate::mcp::OpenedTab { id: append_to.unwrap_or(7), lines: 12 })
+        }
+    }
+
+    #[test]
+    fn open_query_tab_returns_the_id_and_appends_to_it() {
+        let mut b = TabsOnly::default();
+        let text = |r: Result<String, CallError>| match r {
+            Ok(t) => t,
+            Err(CallError::Failed(e)) => format!("ERR {e}"),
+            Err(CallError::UnknownTool) => "UNKNOWN".into(),
+        };
+        let opened = text(call(&mut b, "open_query_tab", &json!({ "connection": "c", "sql": "SELECT 1\n" })));
+        assert!(opened.contains("Opened query tab 7") && opened.contains("append_to_tab: 7"), "{opened}");
+        let added = text(call(&mut b, "open_query_tab", &json!({ "sql": "SELECT 2\n", "append_to_tab": 7 })));
+        assert!(added.starts_with("Added to query tab 7; it now has 12 lines"), "{added}");
+        // A numeric string is accepted too; nonsense and connection-with-append are not.
+        text(call(&mut b, "open_query_tab", &json!({ "sql": "x", "append_to_tab": "7" })));
+        let bad = text(call(&mut b, "open_query_tab", &json!({ "sql": "x", "append_to_tab": "seven" })));
+        assert!(bad.starts_with("ERR") && bad.contains("append_to_tab"), "{bad}");
+        let bad = text(call(&mut b, "open_query_tab", &json!({ "sql": "x", "append_to_tab": 7, "connection": "c" })));
+        assert!(bad.starts_with("ERR") && bad.contains("only apply when opening"), "{bad}");
+        assert_eq!(
+            b.calls,
+            [(Some("c".into()), "SELECT 1\n".into(), None), (None, "SELECT 2\n".into(), Some(7)), (None, "x".into(), Some(7))]
+        );
     }
 
     #[test]

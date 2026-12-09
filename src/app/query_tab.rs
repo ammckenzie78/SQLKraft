@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 use super::completion_popup::CompletionState;
 use super::dialogs::{DialogPurpose, Prompt};
 use super::editor::editor;
+use super::find;
 use super::results::{ResultGrid, ResultView, results_pane};
 use super::{ConnState, SqlKraftApp, keys};
 use crate::db::{ConnectionInfo, Event, FetchResult, Message, Repaint, ServerFacts, Session};
@@ -50,6 +51,9 @@ pub(super) struct QueryTab {
     pub(super) highlight_cache: Option<(u64, f32, bool, LayoutJob)>,
     pub(super) focus_editor: bool,
     pub(super) completion: CompletionState,
+    pub(super) find: super::find::FindState,
+    /// [`sql::summarize`] of the text, keyed by a hash of the part it reads.
+    summary_cache: Option<(u64, Option<String>)>,
 }
 
 impl QueryTab {
@@ -79,11 +83,53 @@ impl QueryTab {
             highlight_cache: None,
             focus_editor: true,
             completion: CompletionState::default(),
+            find: Default::default(),
+            summary_cache: None,
         }
     }
 
     pub(super) fn dirty(&self) -> bool {
         self.text != self.saved_text
+    }
+
+    /// What the script is about (see [`sql::summarize`]), cached.
+    pub(super) fn summary(&mut self) -> Option<&str> {
+        let mut end = self.text.len().min(sql::SUMMARY_SCAN_BYTES);
+        while !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.text[..end].hash(&mut h);
+            h.finish()
+        };
+        if self.summary_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.summary_cache = Some((key, sql::summarize(&self.text)));
+        }
+        self.summary_cache.as_ref().and_then(|(_, s)| s.as_deref())
+    }
+
+    /// The tab's caption: the file name for a saved file, else what the script is about, else
+    /// its `SQLQueryN.sql` name. A `*` marks unsaved changes.
+    pub(super) fn caption(&mut self) -> String {
+        let summary = if self.path.is_none() { self.summary().map(str::to_string) } else { None };
+        let mut c = summary.unwrap_or_else(|| self.title.clone());
+        if self.dirty() {
+            c.push('*');
+        }
+        c
+    }
+
+    /// `server.database (login)`, or "not connected".
+    pub(super) fn connection_label(&self) -> String {
+        match &self.session {
+            Some(s) => {
+                let db = if self.current_db.is_empty() { "" } else { &self.current_db };
+                format!("{}.{db} ({})", s.info.server, s.info.display_user())
+            }
+            None => "not connected".into(),
+        }
     }
 
     fn total_rows(&self) -> usize {
@@ -299,36 +345,171 @@ impl SqlKraftApp {
 
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
         let mut close = None;
-        egui::ScrollArea::horizontal().id_salt("tabstrip").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (i, tab) in self.tabs.iter().enumerate() {
-                    let mut title = tab.title.clone();
-                    if let Some(s) = &tab.session {
-                        let db = if tab.current_db.is_empty() { "" } else { &tab.current_db };
-                        title = format!("{title} - {}.{db} ({})", s.info.server, s.info.display_user());
-                    }
-                    if tab.dirty() {
-                        title.push('*');
-                    }
-                    if tab.status == ExecStatus::Running {
-                        title = format!("⏳ {title}");
-                    }
-                    let r = ui.selectable_label(i == self.active, title);
-                    if r.clicked() {
-                        self.active = i;
-                    }
-                    if r.middle_clicked() {
-                        close = Some(i);
-                    }
-                    if ui.small_button("×").clicked() {
-                        close = Some(i);
-                    }
-                    ui.separator();
-                }
-            });
+        let active = self.active;
+        let active_id = self.tabs.get(active).map(|t| t.id);
+        // Bring the active tab into view when it changes (new tab, Ctrl+Tab, the tab list).
+        let reveal = active_id != self.tab_strip_shown;
+        self.tab_strip_shown = active_id;
+        ui.horizontal(|ui| {
+            let list_width = 90.0;
+            egui::ScrollArea::horizontal()
+                .id_salt("tabstrip")
+                .max_width((ui.available_width() - list_width).max(60.0))
+                // The mouse wheel scrolls the strip, and the tab list reaches every tab: a
+                // scroll bar here only gets in the way.
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i, tab) in self.tabs.iter_mut().enumerate() {
+                            let mut caption = tab.caption();
+                            if tab.status == ExecStatus::Running {
+                                caption = format!("⏳ {caption}");
+                            }
+                            let r = ui.selectable_label(i == active, caption);
+                            let r = r.on_hover_ui(|ui| tab_details(ui, tab));
+                            if reveal && i == active {
+                                r.scroll_to_me(None);
+                            }
+                            if r.clicked() {
+                                self.active = i;
+                            }
+                            if r.middle_clicked() {
+                                close = Some(i);
+                            }
+                            if ui.small_button("×").clicked() {
+                                close = Some(i);
+                            }
+                            ui.separator();
+                        }
+                    });
+                });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.tab_list(ui, &mut close));
         });
         if let Some(i) = close {
             self.request_close_tab(i);
+        }
+    }
+
+    /// The "N tabs" button and its list of every query window: what each holds, where it is
+    /// connected, whether it has unsaved work; searchable by name, connection or text.
+    fn tab_list(&mut self, ui: &mut egui::Ui, close: &mut Option<usize>) {
+        let n = self.tabs.len();
+        let unsaved = self.tabs.iter().filter(|t| t.dirty()).count();
+        let mut label = RichText::new(format!("{n} tab{} ▾", if n == 1 { "" } else { "s" }));
+        if unsaved > 0 {
+            label = label.color(unsaved_color(ui));
+        }
+        let button = ui
+            .button(label)
+            .on_hover_text(format!("All query windows ({unsaved} with unsaved changes)"))
+            .accessible_name("Tab list");
+        let opened = button.clicked();
+        let filter_id = egui::Id::unique("tab_list_filter");
+        let mut activate = None;
+        let mut close_clean = false;
+        egui::Popup::menu(&button)
+            .id(egui::Id::unique("tab_list"))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(460.0);
+                let filter = ui.add(
+                    egui::TextEdit::singleline(&mut self.tab_filter)
+                        .id(filter_id)
+                        .hint_text("Search tabs: name, server, database or text")
+                        .desired_width(f32::INFINITY),
+                ).accessible_name("Search tabs");
+                if opened {
+                    filter.request_focus();
+                }
+                let needle = self.tab_filter.trim().to_lowercase();
+                let summary = if unsaved == 0 {
+                    format!("{n} query window{}, none with unsaved changes", if n == 1 { "" } else { "s" })
+                } else {
+                    format!("{n} query window{}, {unsaved} with unsaved changes (*)", if n == 1 { "" } else { "s" })
+                };
+                ui.label(RichText::new(summary).weak());
+                ui.separator();
+                let mut first_match = None;
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    for (i, tab) in self.tabs.iter_mut().enumerate() {
+                        let caption = tab.caption();
+                        let conn = tab.connection_label();
+                        // A line of the script that matched the search, to show why it's listed.
+                        let mut hit_line = None;
+                        if !needle.is_empty() {
+                            let in_meta = [caption.as_str(), tab.title.as_str(), conn.as_str()]
+                                .iter()
+                                .any(|s| s.to_lowercase().contains(&needle))
+                                || tab.path.as_ref().is_some_and(|p| p.to_string_lossy().to_lowercase().contains(&needle));
+                            hit_line = tab.text.lines().find(|l| l.to_lowercase().contains(&needle)).map(|l| l.trim().to_string());
+                            if !in_meta && hit_line.is_none() {
+                                continue;
+                            }
+                        }
+                        first_match.get_or_insert(i);
+                        ui.horizontal(|ui| {
+                            let mut job = LayoutJob::default();
+                            let style = ui.style();
+                            let strong = egui::TextFormat::simple(egui::TextStyle::Body.resolve(style), ui.visuals().strong_text_color());
+                            let weak = egui::TextFormat::simple(egui::TextStyle::Small.resolve(style), ui.visuals().weak_text_color());
+                            job.append(&caption, 0.0, egui::TextFormat {
+                                color: if tab.dirty() { unsaved_color(ui) } else { strong.color },
+                                ..strong
+                            });
+                            job.append(&format!("\n{conn} · {}", run_summary(tab)), 0.0, weak.clone());
+                            if let Some(line) = &hit_line {
+                                job.append(&format!("\n{}", clip_line(line, 80)), 0.0, egui::TextFormat {
+                                    font_id: egui::FontId::monospace(weak.font_id.size),
+                                    ..weak
+                                });
+                            }
+                            let close_w = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
+                            let row = ui.add_sized(
+                                [ui.available_width() - close_w, 0.0],
+                                egui::Button::selectable(i == self.active, job),
+                            );
+                            let row = row.on_hover_ui(|ui| tab_details(ui, tab));
+                            if row.clicked() {
+                                activate = Some(i);
+                            }
+                            if ui.small_button("×").on_hover_text("Close this query window").clicked() {
+                                *close = Some(i);
+                            }
+                        });
+                    }
+                    if first_match.is_none() {
+                        ui.label(RichText::new("No tab matches.").weak());
+                    }
+                });
+                if filter.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    activate = first_match;
+                }
+                ui.separator();
+                let clean = self.tabs.iter().filter(|t| !t.dirty() && t.status != ExecStatus::Running).count();
+                if ui
+                    .add_enabled(clean > 0, egui::Button::new(format!("Close tabs with no unsaved changes ({clean})")))
+                    .on_hover_text("Keeps every tab marked * and any query that is still running")
+                    .clicked()
+                {
+                    close_clean = true;
+                }
+                if activate.is_some() || close_clean {
+                    ui.close();
+                }
+            });
+        if let Some(i) = activate {
+            self.active = i;
+            self.tabs[i].focus_editor = true;
+            self.tab_filter.clear();
+        }
+        if close_clean {
+            let ids: Vec<u64> =
+                self.tabs.iter().filter(|t| !t.dirty() && t.status != ExecStatus::Running).map(|t| t.id).collect();
+            for id in ids {
+                if let Some(i) = self.tab_index(id) {
+                    self.close_tab(i);
+                }
+            }
         }
     }
 
@@ -370,7 +551,15 @@ impl SqlKraftApp {
                 });
         }
 
-        egui::CentralPanel::default_margins().show(ui, |ui| editor(ui, tab, font_size, dark, &mut self.meta, &opts));
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            if tab.find.open {
+                if find::find_bar(ui, tab) {
+                    tab.focus_editor = true;
+                }
+                ui.separator();
+            }
+            editor(ui, tab, font_size, dark, &mut self.meta, &opts)
+        });
 
         if export {
             self.export_csv(a);
@@ -481,6 +670,64 @@ fn status_bar(ui: &mut egui::Ui, tab: &QueryTab) {
     });
     if tab.status == ExecStatus::Running {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+}
+
+fn unsaved_color(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode { Color32::from_rgb(240, 170, 70) } else { Color32::from_rgb(190, 100, 0) }
+}
+
+fn clip_line(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &s[..at]),
+        None => s.to_string(),
+    }
+}
+
+/// "42 lines · ran OK in 00:00:03, 120 rows", for the tab list and tooltips.
+fn run_summary(tab: &QueryTab) -> String {
+    let lines = tab.text.lines().count();
+    let mut s = format!("{lines} line{}", if lines == 1 { "" } else { "s" });
+    let secs = tab.elapsed.as_secs();
+    let took = format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60);
+    let rows = tab.total_rows();
+    let rows = format!("{rows} row{}", if rows == 1 { "" } else { "s" });
+    match tab.status {
+        ExecStatus::Idle => {}
+        ExecStatus::Running => s.push_str(" · running…"),
+        ExecStatus::Succeeded => s.push_str(&format!(" · ran OK in {took}, {rows}")),
+        ExecStatus::Errors => s.push_str(&format!(" · ran with errors in {took}")),
+        ExecStatus::Cancelled => s.push_str(" · cancelled"),
+    }
+    s
+}
+
+/// A tab's hover card: its file, connection, save state, last run and the start of its text.
+fn tab_details(ui: &mut egui::Ui, tab: &QueryTab) {
+    ui.set_max_width(560.0);
+    match &tab.path {
+        Some(p) => ui.label(RichText::new(p.display().to_string()).strong()),
+        None => ui.label(RichText::new(format!("{} (not saved to a file)", tab.title)).strong()),
+    };
+    ui.label(tab.connection_label());
+    if tab.dirty() {
+        ui.colored_label(unsaved_color(ui), "* Unsaved changes");
+    } else if tab.path.is_some() {
+        ui.label(RichText::new("No unsaved changes").weak());
+    }
+    ui.label(RichText::new(run_summary(tab)).weak());
+    const PREVIEW_LINES: usize = 12;
+    let mut lines = tab.text.lines().skip_while(|l| l.trim().is_empty());
+    let preview: Vec<String> = lines.by_ref().take(PREVIEW_LINES).map(|l| clip_line(l, 100)).collect();
+    if preview.is_empty() {
+        ui.label(RichText::new("(empty)").weak().italics());
+        return;
+    }
+    ui.separator();
+    ui.label(RichText::new(preview.join("\n")).monospace().size(11.0));
+    let more = lines.count();
+    if more > 0 {
+        ui.label(RichText::new(format!("… {more} more line{}", if more == 1 { "" } else { "s" })).weak());
     }
 }
 

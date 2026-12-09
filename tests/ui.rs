@@ -300,7 +300,7 @@ fn live_connect_and_script_procedure_as_create() {
     ui.click("Script as CREATE");
 
     ui.wait_until("the script tab", Duration::from_secs(30), |ui| {
-        ui.harness.query_by_label_contains("SQLQuery2.sql").is_some() && ui.editor_text().contains("CREATE")
+        ui.harness.query_by_label_contains("CREATE PROCEDURE GetCustomer").is_some() && ui.editor_text().contains("CREATE")
     });
     let text = ui.editor_text();
     // `CREATE OR ALTER PROCEDURE` on SQL Server 2016 SP1+, `CREATE PROCEDURE` before.
@@ -604,8 +604,7 @@ fn live_completion_offers_tables_and_alias_columns() {
     ui.harness.get(tree_label(db)).click_secondary();
     ui.harness.run_ok();
     ui.click("New Query");
-    let in_db = format!(".{db} (");
-    ui.wait_until("the query tab to connect", Duration::from_secs(30), |ui| ui.harness.query_by_label_contains(&in_db).is_some());
+    ui.wait_until("the query tab to connect", Duration::from_secs(30), |ui| db_combo(ui).as_deref() == Some(&*db));
 
     ui.harness.get_by_role(Role::MultilineTextInput).focus();
     ui.harness.run_ok();
@@ -684,8 +683,7 @@ fn places_query(info: &sqlkraft::db::ConnectionInfo, settings: Settings) -> (com
     let db = fixture.db.clone();
     ui.expand(&connected, &["Databases"]);
     ui.node_menu(&db, "New Query");
-    let in_db = format!(".{db} (");
-    ui.wait_until("the query tab to connect", Duration::from_secs(30), |ui| ui.harness.query_by_label_contains(&in_db).is_some());
+    ui.wait_until("the query tab to connect", Duration::from_secs(30), |ui| db_combo(ui).as_deref() == Some(&*db));
     ui.harness.get(editor()).focus();
     ui.harness.run_ok();
     // Columns are offered once the catalog has loaded.
@@ -867,8 +865,7 @@ fn live_new_table_scripts_create_table() {
     assert!(text.contains("    [Id] int NOT NULL,\n"), "primary key columns don't allow nulls: {text}");
     assert!(text.contains("    [Label] nvarchar(80) NULL,\n"), "{text}");
     assert!(text.contains("CONSTRAINT [PK_Widgets] PRIMARY KEY CLUSTERED ([Id] ASC)"), "{text}");
-    let in_db = format!(".{db} (");
-    ui.wait_until("the tab to connect to the database", Duration::from_secs(30), |ui| ui.harness.query_by_label_contains(&in_db).is_some());
+    ui.wait_until("the tab to connect to the database", Duration::from_secs(30), |ui| db_combo(ui).as_deref() == Some(&*db));
 }
 
 /// Design on dbo.Customers loads its columns; an identity change is refused with a message,
@@ -910,6 +907,105 @@ fn live_design_scripts_alter_table() {
 }
 
 /// Shortcut labels say Cmd+ on macOS, like the app's own `keys` helper.
+/// Ctrl+F finds in the script, counting matches; Enter steps; Ctrl+H replaces; Esc closes.
+#[test]
+fn find_and_replace_in_the_editor() {
+    let mut ui = Ui::start(Settings::default());
+    ui.click("Cancel");
+    ui.open_file("find.sql", "SELECT a FROM t
+WHERE a = 1 AND b = 'a'
+");
+    ui.harness.get_by_role(Role::MultilineTextInput).focus();
+    ui.harness.run_ok();
+    ui.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    ui.harness.run_ok();
+    assert!(ui.has("Find"), "Ctrl+F opens the find bar");
+    assert!(!ui.has("Replace All"));
+
+    ui.harness.get_by_label("Find").type_text("a");
+    ui.harness.run_ok();
+    assert!(ui.has("1 of 4"), "a, a, the A of AND, 'a'");
+    ui.click("\"ab\"");
+    assert!(ui.has("1 of 3"), "whole word skips AND");
+    ui.harness.get_by_label("Find").focus();
+    ui.harness.run_ok();
+    ui.harness.key_press(egui::Key::Enter);
+    ui.harness.run_ok();
+    assert!(ui.has("2 of 3"), "Enter goes to the next match");
+    ui.harness.key_press(egui::Key::F3);
+    ui.harness.run_ok();
+    assert!(ui.has("3 of 3"));
+    ui.harness.key_press(egui::Key::F3);
+    ui.harness.run_ok();
+    assert!(ui.has("1 of 3"), "and wraps around");
+
+    ui.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::H);
+    ui.harness.run_ok();
+    ui.harness.get_by_label("Replace with").focus();
+    ui.harness.run_ok();
+    ui.harness.get_by_label("Replace with").type_text("x");
+    ui.harness.run_ok();
+    ui.click("Replace All");
+    assert_eq!(ui.editor_text(), "SELECT x FROM t
+WHERE x = 1 AND b = 'x'
+");
+    assert!(ui.has("Replaced 3 occurrences"));
+    assert!(ui.has("No results"));
+    assert!(ui.has("find.sql*"), "replacing marks the tab dirty");
+
+    ui.harness.get_by_label("Find").focus();
+    ui.harness.run_ok();
+    ui.harness.key_press(egui::Key::Escape);
+    ui.harness.run_ok();
+    assert!(!ui.has("Replace All"), "Esc closes the bar");
+}
+
+/// The tab list finds a tab by its text, switches to it, and closes the tabs with nothing to
+/// save; Ctrl+Tab cycles.
+#[test]
+fn tab_list_searches_switches_and_closes_clean_tabs() {
+    let mut ui = Ui::start(Settings::default());
+    ui.click("Cancel");
+    ui.open_file("a.sql", "SELECT 1 FROM Customers");
+    ui.open_file("b.sql", "-- month end
+UPDATE Orders SET x = 1");
+    ui.open_file("c.sql", "");
+    assert_eq!(ui.editor_text(), "");
+
+    ui.harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Tab);
+    ui.harness.run_ok();
+    assert_eq!(ui.editor_text(), "SELECT 1 FROM Customers", "Ctrl+Tab wraps to the first tab");
+    ui.harness.key_press_modifiers(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab);
+    ui.harness.run_ok();
+    assert_eq!(ui.editor_text(), "", "Ctrl+Shift+Tab goes back");
+
+    ui.click("Tab list");
+    assert!(ui.has("3 query windows, none with unsaved changes"));
+    ui.harness.get_by_label("Search tabs").type_text("orders");
+    ui.harness.run_ok();
+    assert!(ui.harness.query_by_label_contains("UPDATE Orders SET x = 1").is_some(), "shows the line that matched");
+    assert!(ui.harness.query_by_label_contains("Customers").is_none(), "a.sql doesn't match");
+    ui.harness.key_press(egui::Key::Enter);
+    ui.harness.run_ok();
+    assert_eq!(ui.editor_text(), "-- month end
+UPDATE Orders SET x = 1", "Enter opens the first match");
+    assert!(!ui.has("Search tabs"), "and closes the list");
+
+    let editor = ui.harness.get_by_role(Role::MultilineTextInput);
+    editor.focus();
+    ui.harness.run_ok();
+    ui.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::End);
+    ui.harness.get_by_role(Role::MultilineTextInput).type_text(";");
+    ui.harness.run_ok();
+    assert!(ui.has("b.sql*"));
+
+    ui.click("Tab list");
+    assert!(ui.has("3 query windows, 1 with unsaved changes (*)"));
+    ui.click("Close tabs with no unsaved changes (2)");
+    assert!(ui.has("b.sql*"));
+    assert!(!ui.has("a.sql") && !ui.has("c.sql"));
+}
+
 fn keys(text: &str) -> String {
     if cfg!(target_os = "macos") { text.replace("Ctrl+", "Cmd+") } else { text.to_owned() }
 }

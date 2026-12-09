@@ -72,6 +72,15 @@ pub struct ActiveQuery {
     pub selection: Option<String>,
 }
 
+/// A query tab that `open_query_tab` opened or added to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenedTab {
+    /// Pass back as `append_to_tab` to add more to it.
+    pub id: u64,
+    /// Lines in the tab now.
+    pub lines: usize,
+}
+
 /// Where the tools get their data. All calls block; the server handles one request at a time.
 pub trait Backend {
     fn connections(&mut self) -> Vec<ConnectionSummary>;
@@ -98,7 +107,15 @@ pub trait Backend {
         anyhow::bail!("Needs the SQLKraft window: open SQLKraft and enable Claude Code access.")
     }
 
-    fn open_query_tab(&mut self, _connection: Option<&str>, _database: Option<&str>, _sql: &str) -> anyhow::Result<()> {
+    /// Opens a tab with `sql`, or with `append_to` adds `sql` to the end of a tab this
+    /// server opened earlier.
+    fn open_query_tab(
+        &mut self,
+        _connection: Option<&str>,
+        _database: Option<&str>,
+        _sql: &str,
+        _append_to: Option<u64>,
+    ) -> anyhow::Result<OpenedTab> {
         anyhow::bail!("Needs the SQLKraft window: open SQLKraft and enable Claude Code access.")
     }
 

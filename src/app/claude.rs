@@ -18,6 +18,8 @@ pub(super) struct Claude {
     log: VecDeque<(String, String)>,
     pub(super) show_log: bool,
     error: Option<String>,
+    /// Tabs opened through `open_query_tab`: the only ones Claude may add to.
+    tabs: std::collections::HashSet<u64>,
 }
 
 impl SqlKraftApp {
@@ -55,22 +57,12 @@ impl SqlKraftApp {
                     let q = self.active_query();
                     let _ = reply.send(q);
                 }
-                GuiCall::OpenTab { connection, database, sql, reply } => {
-                    let info = connection
-                        .as_deref()
-                        .and_then(|name| self.claude_connections().into_iter().find(|c| c.name == name).map(|c| c.info));
-                    let r = match (connection, info) {
-                        (Some(name), None) => Err(anyhow::anyhow!("No connection named `{name}`")),
-                        (_, info) => {
-                            let info = match (info, database) {
-                                (Some(i), Some(db)) => Some(i.with_database(&db)),
-                                (i, _) => i,
-                            };
-                            self.new_query(info, sql);
-                            self.claude_log("open_query_tab", "opened a script for you to review");
-                            Ok(())
-                        }
-                    };
+                GuiCall::OpenTab { sql, append_to: Some(id), reply, .. } => {
+                    let r = self.append_to_claude_tab(id, &sql);
+                    let _ = reply.send(r);
+                }
+                GuiCall::OpenTab { connection, database, sql, append_to: None, reply } => {
+                    let r = self.open_claude_tab(connection, database, sql);
                     let _ = reply.send(r);
                 }
                 GuiCall::Log { tool, summary } => self.claude_log(&tool, &summary),
@@ -78,6 +70,52 @@ impl SqlKraftApp {
                 GuiCall::ClientDisconnected => self.claude.clients = self.claude.clients.saturating_sub(1),
             }
         }
+    }
+
+    /// Opens a tab with Claude's script, remembering it as one Claude may add to.
+    fn open_claude_tab(
+        &mut self,
+        connection: Option<String>,
+        database: Option<String>,
+        sql: String,
+    ) -> anyhow::Result<crate::mcp::OpenedTab> {
+        let info = connection
+            .as_deref()
+            .and_then(|name| self.claude_connections().into_iter().find(|c| c.name == name).map(|c| c.info));
+        if let (Some(name), None) = (&connection, &info) {
+            anyhow::bail!("No connection named `{name}`");
+        }
+        let info = match (info, database) {
+            (Some(i), Some(db)) => Some(i.with_database(&db)),
+            (i, _) => i,
+        };
+        self.new_query(info, sql);
+        self.claude_log("open_query_tab", "opened a script for you to review");
+        let tab = &self.tabs[self.active];
+        self.claude.tabs.insert(tab.id);
+        Ok(crate::mcp::OpenedTab { id: tab.id, lines: line_count(&tab.text) })
+    }
+
+    /// Adds `sql` to the end of a tab Claude opened, and shows that tab.
+    fn append_to_claude_tab(&mut self, id: u64, sql: &str) -> anyhow::Result<crate::mcp::OpenedTab> {
+        let Some(i) = self.tab_index(id) else {
+            self.claude.tabs.remove(&id);
+            anyhow::bail!("Query tab {id} is not open (the user may have closed it); open a new one");
+        };
+        if !self.claude.tabs.contains(&id) {
+            anyhow::bail!("Query tab {id} wasn't opened by open_query_tab; only those tabs can be added to");
+        }
+        let tab = &mut self.tabs[i];
+        // A tab the user hasn't touched stays "nothing to save", as a freshly opened one is.
+        let untouched = !tab.dirty();
+        tab.text.push_str(sql);
+        if untouched {
+            tab.saved_text.clone_from(&tab.text);
+        }
+        let lines = line_count(&tab.text);
+        self.active = i;
+        self.claude_log("open_query_tab", &format!("added {} line(s) to tab {id}", line_count(sql)));
+        Ok(crate::mcp::OpenedTab { id, lines })
     }
 
     fn claude_log(&mut self, tool: &str, summary: &str) {
@@ -177,4 +215,53 @@ impl SqlKraftApp {
 pub fn setup_command() -> String {
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "sqlkraft".into());
     format!("claude mcp add --scope user sqlkraft -- \"{exe}\" --mcp")
+}
+
+fn line_count(text: &str) -> usize {
+    text.lines().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    #[test]
+    fn claude_can_only_add_to_its_own_open_tabs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("sqlkraft-claude-tabs-{}", uuid::Uuid::new_v4().simple()));
+        let settings = Settings { dir: Some(dir.clone()), claude_bridge: false, ..Settings::default() };
+        let mut app = SqlKraftApp::with_settings(&egui::Context::default(), rt.handle().clone(), settings);
+        app.dialog = None;
+
+        let first = app.open_claude_tab(None, None, "SELECT 1;\n".into()).unwrap();
+        assert_eq!(first.lines, 1);
+        let added = app.append_to_claude_tab(first.id, "SELECT 2;\nSELECT 3;\n").unwrap();
+        assert_eq!(added, crate::mcp::OpenedTab { id: first.id, lines: 3 });
+        let tab = &app.tabs[app.tab_index(first.id).unwrap()];
+        assert_eq!(tab.text, "SELECT 1;\nSELECT 2;\nSELECT 3;\n");
+        assert!(!tab.dirty(), "an untouched tab stays clean");
+
+        // The user's own tab can't be added to; the Claude tab is shown when added to.
+        app.new_query(None, "-- mine".into());
+        let mine = app.tabs[app.active].id;
+        let err = app.append_to_claude_tab(mine, "DROP TABLE x;").unwrap_err().to_string();
+        assert!(err.contains("wasn't opened by open_query_tab"), "{err}");
+        assert_eq!(app.tabs[app.tab_index(mine).unwrap()].text, "-- mine");
+        app.append_to_claude_tab(first.id, "SELECT 4;\n").unwrap();
+        assert_eq!(app.tabs[app.active].id, first.id);
+
+        // Edits by the user are kept and still count as unsaved.
+        app.tabs[app.active].text.push_str("-- edited\n");
+        app.append_to_claude_tab(first.id, "SELECT 5;\n").unwrap();
+        assert!(app.tabs[app.active].dirty());
+        assert!(app.tabs[app.active].text.ends_with("-- edited\nSELECT 5;\n"));
+
+        // A closed tab can't be added to.
+        let i = app.tab_index(first.id).unwrap();
+        app.close_tab(i);
+        let err = app.append_to_claude_tab(first.id, "SELECT 6;").unwrap_err().to_string();
+        assert!(err.contains("is not open"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
