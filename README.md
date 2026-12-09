@@ -278,6 +278,12 @@ Safety:
 Tools: `list_connections`, `list_databases`, `list_objects`, `describe_object`,
 `get_definition`, `run_query`, `get_active_query`, `open_query_tab`.
 
+`open_query_tab` returns the new tab's id. A script too long for Claude to write in one tool
+call (each call is limited by how much Claude can output at once) can be built up in parts: Claude
+opens the tab with the first part, then calls `open_query_tab` again with `append_to_tab` set to
+that id for each further part. Claude can only add to tabs it opened this way that are still
+open, never to your own tabs; if you've edited the tab in between, your edits are kept.
+
 ## Testing
 
 ```sh
