@@ -5,7 +5,7 @@ use eframe::egui::{self, Align, Color32, Layout};
 use super::dialogs::DialogPurpose;
 use super::{Action, ConnState, SqlKraftApp};
 use crate::db::Session;
-use crate::explorer::{self, Children, Node, NodeKind};
+use crate::explorer::{self, Children, DbFilter, Node, NodeKind};
 use crate::icons;
 use crate::properties;
 use crate::scripting::ScriptMode;
@@ -27,6 +27,7 @@ impl SqlKraftApp {
             if self.servers.is_empty() {
                 ui.weak("Not connected. Click Connect to add a server.");
             }
+            let settings = &self.settings;
             for (si, server) in self.servers.iter_mut().enumerate() {
                 let label = match (&server.state, &server.facts) {
                     (ConnState::Connected, Some(f)) => {
@@ -55,6 +56,7 @@ impl SqlKraftApp {
                     selected,
                     server_name: &server.info.server,
                     claude_writes: server.claude_writes,
+                    db_filter: settings.db_filter(&server.info.server),
                 };
                 show_node(ui, &mut server.root, &ctx, &mut actions);
             }
@@ -81,6 +83,8 @@ struct NodeCtx<'a> {
     selected: Option<u64>,
     /// The user let Claude change data on this server.
     claude_writes: bool,
+    /// The Databases folder's filter, when one is set.
+    db_filter: Option<&'a DbFilter>,
 }
 
 /// The name the Properties pane shows: the object's own name, without the extras in its label.
@@ -143,7 +147,11 @@ fn show_node(ui: &mut egui::Ui, node: &mut Node, ctx: &NodeCtx, actions: &mut Ve
     }
     let kind = node.kind.clone();
     let badge = node.badge;
-    let label = if painted { node.label.clone() } else { format!("{icon} {}", node.label) };
+    let mut label = if painted { node.label.clone() } else { format!("{icon} {}", node.label) };
+    let filter = ctx.db_filter.filter(|_| kind == NodeKind::DatabasesFolder);
+    if filter.is_some() {
+        label.push_str(" (filtered)");
+    }
     let select_action = select(false);
     let show_action = select(true);
     let header = state.show_header(ui, |ui| {
@@ -178,8 +186,19 @@ fn show_node(ui: &mut egui::Ui, node: &mut Node, ctx: &NodeCtx, actions: &mut Ve
             if children.is_empty() {
                 ui.weak("(empty)");
             }
+            let mut hidden = 0;
             for c in children {
+                if let (Some(f), NodeKind::Database { db }) = (filter, &c.kind)
+                    && !f.shows(db, c.read_only)
+                {
+                    hidden += 1;
+                    continue;
+                }
                 show_node(ui, c, ctx, actions);
+            }
+            if hidden > 0 {
+                let s = if hidden == 1 { "" } else { "s" };
+                ui.weak(format!("{hidden} database{s} hidden by the filter"));
             }
         }
     });
@@ -188,7 +207,7 @@ fn show_node(ui: &mut egui::Ui, node: &mut Node, ctx: &NodeCtx, actions: &mut Ve
         actions.push(select_action);
     }
     header_label.context_menu(|ui| {
-        node_menu(ui, &kind, ctx.server, ctx.claude_writes, actions, &refresh);
+        node_menu(ui, &kind, ctx, actions, &refresh);
         if properties::query(&kind).is_some() {
             ui.separator();
             if ui.button("Properties").clicked() {
@@ -208,14 +227,8 @@ fn show_node(ui: &mut egui::Ui, node: &mut Node, ctx: &NodeCtx, actions: &mut Ve
     }
 }
 
-fn node_menu(
-    ui: &mut egui::Ui,
-    kind: &NodeKind,
-    server: usize,
-    claude_writes: bool,
-    actions: &mut Vec<Action>,
-    refresh: &std::cell::Cell<bool>,
-) {
+fn node_menu(ui: &mut egui::Ui, kind: &NodeKind, ctx: &NodeCtx, actions: &mut Vec<Action>, refresh: &std::cell::Cell<bool>) {
+    let (server, claude_writes) = (ctx.server, ctx.claude_writes);
     let mut item = |ui: &mut egui::Ui, label: &str, action: Action| {
         if ui.button(label).clicked() {
             actions.push(action);
@@ -233,6 +246,11 @@ fn node_menu(
         }
         NodeKind::DatabasesFolder => {
             item(ui, "Restore Database…", Action::Restore { server, db: None });
+            ui.separator();
+            item(ui, "Filter…", Action::EditDbFilter(server));
+            if ctx.db_filter.is_some() {
+                item(ui, "Remove Filter", Action::ClearDbFilter(server));
+            }
         }
         NodeKind::Database { db } => {
             item(ui, "New Query", Action::NewQuery { server, db: Some(db.clone()) });

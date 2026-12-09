@@ -14,6 +14,7 @@ const WARNING: Color32 = Color32::from_rgb(0xD9, 0x8E, 0x1A);
 const CONTAINED: Color32 = Color32::from_rgb(0x1D, 0x9E, 0x75);
 /// Red like SSMS's disabled marker; the white bar, not the colour, tells it from Offline.
 const DISABLED: Color32 = OFFLINE;
+const READ_ONLY: Color32 = Color32::from_rgb(0x7F, 0x6C, 0xD9);
 
 /// Whether `kind` gets a painted icon (the rest keep their text glyph).
 pub fn is_painted(kind: &NodeKind) -> bool {
@@ -37,6 +38,7 @@ pub fn badge_tooltip(kind: &NodeKind, badge: Badge) -> Option<&'static str> {
         (_, Badge::Restoring) => "Restoring",
         (_, Badge::Warning) => "Not available (suspect, emergency or recovering)",
         (_, Badge::Disabled) => "Disabled",
+        (_, Badge::ReadOnly) => "Read-only",
     })
 }
 
@@ -125,6 +127,7 @@ fn paint_badge(painter: &egui::Painter, bg: Color32, u: f32, c: Pos2, badge: Bad
         Badge::Warning => WARNING,
         Badge::Contained => CONTAINED,
         Badge::Disabled => DISABLED,
+        Badge::ReadOnly => READ_ONLY,
     };
     // A ring of background colour separates the badge from the glyph underneath.
     painter.circle_filled(c, 4.8 * u, bg);
@@ -156,6 +159,14 @@ fn paint_badge(painter: &egui::Painter, bg: Color32, u: f32, c: Pos2, badge: Bad
             // No-entry bar.
             let bar = Stroke::new((1.4 * u).max(1.0), Color32::WHITE);
             painter.line_segment([at(-2.2, 0.0), at(2.2, 0.0)], bar);
+        }
+        Badge::ReadOnly => {
+            // Padlock: shackle arc over a solid body.
+            painter.add(Shape::line(ellipse(at(0.0, -0.4), 1.3 * u, 1.5 * u, 180.0, 360.0), w));
+            painter.line_segment([at(-1.3, -0.4), at(-1.3, 0.0)], w);
+            painter.line_segment([at(1.3, -0.4), at(1.3, 0.0)], w);
+            let body = Rect::from_min_max(at(-2.0, -0.1), at(2.0, 2.4));
+            painter.rect_filled(body, 0.4 * u, Color32::WHITE);
         }
         Badge::None => {}
     }
