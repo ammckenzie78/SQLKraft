@@ -61,7 +61,8 @@ fn agent_jobs_steps_and_schedules() {
     assert!(labels(&f.browse(&[])).contains(&"SQL Server Agent"));
     assert_eq!(labels(&f.browse(&["SQL Server Agent"])), ["Jobs"]);
 
-    let label = format!("{name} (disabled)");
+    // Disabled shows as an icon badge, not in the label.
+    let label = name.clone();
     let jobs = f.browse(&["SQL Server Agent", "Jobs"]);
     let (_, job_kind) = jobs.iter().find(|(l, _)| *l == label).unwrap_or_else(|| panic!("{label} not in {:?}", labels(&jobs)));
     let NodeKind::Job { job_id, name: job_name } = job_kind else { panic!("{job_kind:?}") };

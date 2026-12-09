@@ -85,6 +85,9 @@ enum Action {
     Reconnect(usize),
     CopyText(String),
     ToggleClaudeWrites(usize),
+    /// Databases → Filter… / Remove Filter.
+    EditDbFilter(usize),
+    ClearDbFilter(usize),
     /// Tasks → Shrink → Database… (`database`) or Files….
     Shrink { server: usize, db: String, database: bool },
     BackUp { server: usize, db: String },
@@ -112,6 +115,8 @@ pub struct SqlKraftApp {
     allow_quit: bool,
     toast: Option<(String, Instant)>,
     show_about: bool,
+    /// The server whose Databases filter window is open.
+    db_filter_window: Option<String>,
     claude: claude::Claude,
     file_dialogs: Box<dyn FileDialogs>,
     shrink: Option<shrink_dialog::ShrinkDialog>,
@@ -157,6 +162,7 @@ impl SqlKraftApp {
             allow_quit: false,
             toast: None,
             show_about: false,
+            db_filter_window: None,
             claude: Default::default(),
             file_dialogs: Box::new(NativeFileDialogs),
             shrink: None,
@@ -386,6 +392,17 @@ impl SqlKraftApp {
                     s.claude_writes = !s.claude_writes;
                 }
             }
+            Action::EditDbFilter(i) => {
+                if let Some(s) = self.servers.get(i) {
+                    self.db_filter_window = Some(s.info.server.clone());
+                }
+            }
+            Action::ClearDbFilter(i) => {
+                if let Some(s) = self.servers.get(i) {
+                    self.settings.db_filters.remove(&s.info.server.to_lowercase());
+                    self.settings.save();
+                }
+            }
             Action::Shrink { server, db, database } => self.open_shrink(server, db, database),
             Action::BackUp { server, db } => self.open_backup(server, db),
             Action::Restore { server, db } => self.open_restore(server, db),
@@ -602,6 +619,7 @@ impl eframe::App for SqlKraftApp {
         self.connect_dialog(&ctx);
         self.prompts(&ctx);
         self.about(&ctx);
+        self.db_filter_dialog(&ctx);
         self.claude_log_window(&ctx);
         self.shrink_window(&ctx);
         self.backup_window(&ctx);

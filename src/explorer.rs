@@ -51,9 +51,9 @@ impl NodeKind {
             NodeKind::Function { .. } => "ƒ",
             NodeKind::Job { .. } => "📋",
             NodeKind::JobSchedule { .. } => "📅",
+            NodeKind::Login { .. } => "👤",
             NodeKind::Column { .. }
             | NodeKind::Index { .. }
-            | NodeKind::Login { .. }
             | NodeKind::JobStep { .. }
             | NodeKind::Leaf => "•",
             _ => "📁",
@@ -127,19 +127,19 @@ pub enum Badge {
     Warning,
     /// Database has partial containment; on a server, contained database authentication is on.
     Contained,
+    /// Login, Agent job or job schedule is disabled.
+    Disabled,
+    /// Database is READ_ONLY.
+    ReadOnly,
 }
 
 impl Badge {
-    /// Badge for a `sys.databases` row: state wins over containment.
-    pub fn for_database(state_desc: &str, containment: &str) -> Badge {
+    /// Badge for a `sys.databases` row: state wins over read-only, read-only over containment.
+    pub fn for_database(state_desc: &str, containment: &str, read_only: bool) -> Badge {
         match state_desc {
-            "" | "ONLINE" => {
-                if containment == "1" {
-                    Badge::Contained
-                } else {
-                    Badge::None
-                }
-            }
+            "" | "ONLINE" if read_only => Badge::ReadOnly,
+            "" | "ONLINE" if containment == "1" => Badge::Contained,
+            "" | "ONLINE" => Badge::None,
             "OFFLINE" | "OFFLINE_SECONDARY" => Badge::Offline,
             "RESTORING" => Badge::Restoring,
             _ => Badge::Warning,
@@ -153,6 +153,9 @@ pub struct Node {
     pub children: Children,
     pub id: u64,
     pub badge: Badge,
+    /// A read-only database (kept apart from the badge, which a bad state can override), for
+    /// [`DbFilter`].
+    pub read_only: bool,
 }
 
 impl Node {
@@ -162,7 +165,15 @@ impl Node {
         } else {
             Children::NotLoaded
         };
-        Self { label: label.into(), kind, children, id: next_id(), badge: Badge::None }
+        Self { label: label.into(), kind, children, id: next_id(), badge: Badge::None, read_only: false }
+    }
+
+    /// Marks a login, job or schedule as disabled: shown by the icon, not the label.
+    fn disabled_if(mut self, disabled: bool) -> Self {
+        if disabled {
+            self.badge = Badge::Disabled;
+        }
+        self
     }
 
     fn folder(label: &str, kind: NodeKind) -> Self {
@@ -216,6 +227,45 @@ impl Node {
     pub fn hide_agent(&mut self) {
         if let Children::Loaded(children) = &mut self.children {
             children.retain(|c| c.kind != NodeKind::AgentFolder);
+        }
+    }
+}
+
+/// How [`DbFilter::name`] is matched against a database name (ignoring case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum NameMatch {
+    #[default]
+    Contains,
+    DoesNotContain,
+}
+
+/// The Databases folder's filter, saved per server. System databases are never filtered.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DbFilter {
+    pub name: String,
+    pub name_match: NameMatch,
+    pub hide_read_only: bool,
+}
+
+impl DbFilter {
+    pub fn is_active(&self) -> bool {
+        self.hide_read_only || !self.name.trim().is_empty()
+    }
+
+    /// Whether a database stays visible.
+    pub fn shows(&self, db: &str, read_only: bool) -> bool {
+        if self.hide_read_only && read_only {
+            return false;
+        }
+        let needle = self.name.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        let found = db.to_lowercase().contains(&needle);
+        match self.name_match {
+            NameMatch::Contains => found,
+            NameMatch::DoesNotContain => !found,
         }
     }
 }
@@ -289,15 +339,15 @@ fn static_children(kind: &NodeKind) -> Option<Vec<Node>> {
 fn children_query(kind: &NodeKind) -> Option<String> {
     Some(match kind {
         NodeKind::DatabasesFolder => {
-            "SELECT name, CASE WHEN database_id <= 4 THEN 1 ELSE 0 END, state_desc, containment \
+            "SELECT name, CASE WHEN database_id <= 4 THEN 1 ELSE 0 END, state_desc, containment, is_read_only \
              FROM sys.databases ORDER BY name"
                 .into()
         }
         NodeKind::SystemDatabasesFolder => {
-            "SELECT name, 1, state_desc, containment FROM sys.databases WHERE database_id <= 4 ORDER BY name".into()
+            "SELECT name, 1, state_desc, containment, is_read_only FROM sys.databases WHERE database_id <= 4 ORDER BY name".into()
         }
         NodeKind::LoginsFolder => {
-            "SELECT name, type_desc FROM sys.server_principals \
+            "SELECT name, type_desc, is_disabled FROM sys.server_principals \
              WHERE type IN ('S','U','G','E','X') ORDER BY name"
                 .into()
         }
@@ -373,14 +423,16 @@ fn build_children(kind: &NodeKind, rows: Vec<Vec<Cell>>) -> Vec<Node> {
         NodeKind::SystemDatabasesFolder => rows.iter().map(|r| database_node(r)).collect(),
         NodeKind::LoginsFolder => rows
             .iter()
-            .map(|r| Node::new(format!("{} ({})", s(r, 0), s(r, 1).to_lowercase().replace('_', " ")), NodeKind::Login { name: s(r, 0) }))
+            .map(|r| {
+                let label = format!("{} ({})", s(r, 0), s(r, 1).to_lowercase().replace('_', " "));
+                Node::new(label, NodeKind::Login { name: s(r, 0) }).disabled_if(s(r, 2) == "1")
+            })
             .collect(),
         NodeKind::JobsFolder => rows
             .iter()
             .map(|r| {
                 let name = s(r, 1);
-                let label = if s(r, 2) == "0" { format!("{name} (disabled)") } else { name.clone() };
-                Node::new(label, NodeKind::Job { job_id: s(r, 0), name })
+                Node::new(name.clone(), NodeKind::Job { job_id: s(r, 0), name }).disabled_if(s(r, 2) == "0")
             })
             .collect(),
         NodeKind::JobStepsFolder { job_id } => rows
@@ -397,8 +449,8 @@ fn build_children(kind: &NodeKind, rows: Vec<Vec<Cell>>) -> Vec<Node> {
             .filter_map(|r| {
                 let schedule_id = s(r, 0).parse().ok()?;
                 let name = s(r, 1);
-                let label = if s(r, 2) == "0" { format!("{name} (disabled)") } else { name.clone() };
-                Some(Node::new(label, NodeKind::JobSchedule { job_id: job_id.clone(), schedule_id, name }))
+                let kind = NodeKind::JobSchedule { job_id: job_id.clone(), schedule_id, name: name.clone() };
+                Some(Node::new(name, kind).disabled_if(s(r, 2) == "0"))
             })
             .collect(),
         NodeKind::TablesFolder { db } => objects(&rows, |schema, name| NodeKind::Table {
@@ -476,7 +528,8 @@ fn database_node(r: &[Cell]) -> Node {
         format!("{name} ({})", state.to_lowercase())
     };
     let mut n = Node::new(label, NodeKind::Database { db: name });
-    n.badge = Badge::for_database(&state, &s(r, 3));
+    n.read_only = s(r, 4) == "1";
+    n.badge = Badge::for_database(&state, &s(r, 3), n.read_only);
     if !(state.is_empty() || state == "ONLINE") {
         n.children = Children::Loaded(Vec::new());
     }
@@ -658,12 +711,46 @@ mod tests {
 
     #[test]
     fn database_badges() {
-        assert_eq!(Badge::for_database("ONLINE", "0"), Badge::None);
-        assert_eq!(Badge::for_database("ONLINE", "1"), Badge::Contained);
-        assert_eq!(Badge::for_database("OFFLINE", "1"), Badge::Offline);
-        assert_eq!(Badge::for_database("RESTORING", "0"), Badge::Restoring);
-        assert_eq!(Badge::for_database("SUSPECT", "0"), Badge::Warning);
-        assert_eq!(Badge::for_database("RECOVERY_PENDING", "0"), Badge::Warning);
+        assert_eq!(Badge::for_database("ONLINE", "0", false), Badge::None);
+        assert_eq!(Badge::for_database("ONLINE", "1", false), Badge::Contained);
+        assert_eq!(Badge::for_database("ONLINE", "1", true), Badge::ReadOnly);
+        assert_eq!(Badge::for_database("OFFLINE", "1", true), Badge::Offline);
+        assert_eq!(Badge::for_database("RESTORING", "0", false), Badge::Restoring);
+        assert_eq!(Badge::for_database("SUSPECT", "0", false), Badge::Warning);
+        assert_eq!(Badge::for_database("RECOVERY_PENDING", "0", false), Badge::Warning);
+    }
+
+    #[test]
+    fn read_only_databases() {
+        let c = |v: &[&str]| -> Vec<Cell> { v.iter().map(|x| Some(x.to_string())).collect() };
+        let dbs = build_children(
+            &NodeKind::DatabasesFolder,
+            vec![c(&["shop", "0", "ONLINE", "0", "0"]), c(&["imis_2019", "0", "ONLINE", "0", "1"])],
+        );
+        assert_eq!(dbs[2].label, "imis_2019");
+        assert!(dbs[2].read_only);
+        assert_eq!(dbs[2].badge, Badge::ReadOnly);
+        assert!(!dbs[1].read_only);
+    }
+
+    #[test]
+    fn database_filter() {
+        let off = DbFilter::default();
+        assert!(!off.is_active());
+        assert!(off.shows("anything", true));
+
+        let ro = DbFilter { hide_read_only: true, ..Default::default() };
+        assert!(ro.is_active());
+        assert!(!ro.shows("imis_2019", true));
+        assert!(ro.shows("shop", false));
+
+        let not_imis = DbFilter { name: " IMIS ".into(), name_match: NameMatch::DoesNotContain, ..Default::default() };
+        assert!(!not_imis.shows("Archive_imis_2019", false));
+        assert!(not_imis.shows("shop", false));
+
+        let only_imis = DbFilter { name: "imis".into(), ..Default::default() };
+        assert!(only_imis.shows("IMIS_Live", false));
+        assert!(!only_imis.shows("shop", false));
     }
 
     #[test]
@@ -689,7 +776,9 @@ mod tests {
         let c = |v: &[&str]| -> Vec<Cell> { v.iter().map(|x| Some(x.to_string())).collect() };
         let jobs = build_children(&NodeKind::JobsFolder, vec![c(&["A-1", "Backup", "1"]), c(&["B-2", "Old", "0"])]);
         let labels: Vec<_> = jobs.iter().map(|n| n.label.as_str()).collect();
-        assert_eq!(labels, ["Backup", "Old (disabled)"]);
+        assert_eq!(labels, ["Backup", "Old"]);
+        assert_eq!(jobs[0].badge, Badge::None);
+        assert_eq!(jobs[1].badge, Badge::Disabled);
         assert_eq!(jobs[1].kind, NodeKind::Job { job_id: "B-2".into(), name: "Old".into() });
 
         let steps = build_children(
@@ -700,6 +789,24 @@ mod tests {
         assert_eq!(steps[1].label, "2. Copy (Operating system (CmdExec))");
         assert_eq!(steps[1].kind, NodeKind::JobStep { job_id: "A-1".into(), step_id: 2, name: "Copy".into() });
         assert!(steps[0].is_leaf());
+    }
+
+    #[test]
+    fn disabled_logins_and_schedules() {
+        let c = |v: &[&str]| -> Vec<Cell> { v.iter().map(|x| Some(x.to_string())).collect() };
+        let logins = build_children(
+            &NodeKind::LoginsFolder,
+            vec![c(&["sa", "SQL_LOGIN", "1"]), c(&["app", "SQL_LOGIN", "0"])],
+        );
+        assert_eq!(logins[0].label, "sa (sql login)");
+        assert_eq!((logins[0].badge, logins[1].badge), (Badge::Disabled, Badge::None));
+
+        let schedules = build_children(
+            &NodeKind::JobSchedulesFolder { job_id: "A-1".into() },
+            vec![c(&["7", "Nightly", "0"])],
+        );
+        assert_eq!(schedules[0].label, "Nightly");
+        assert_eq!(schedules[0].badge, Badge::Disabled);
     }
 
     #[test]
