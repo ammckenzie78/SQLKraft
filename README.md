@@ -46,6 +46,16 @@ desktop app, a single binary with no .NET or ODBC, and it runs on Linux, Windows
 **Query windows**
 - Each tab has its own connection (its own SPID), like SSMS.
 - T-SQL syntax highlighting and line numbers.
+- **Ctrl+F** finds in the script (match case, whole word), highlighting every match; Enter / F3
+  goes to the next, Shift+Enter / Shift+F3 to the previous. **Ctrl+H** adds Replace and Replace All.
+- Tabs say what they hold: a saved file shows its name; an unsaved script shows a leading `--`
+  comment if it starts with one, else its first statement (`SELECT Orders`, `UPDATE Customers`,
+  `EXEC usp_Load`), so `SQLQuery7.sql` is only for empty tabs. `*` marks unsaved changes.
+  Hovering a tab shows its file, connection, last run and the start of its text.
+- The **tabs ▾** button at the end of the strip lists every query window with its connection and
+  save state, and searches them by name, server, database or text (showing the line that
+  matched). It can close every tab that has no unsaved changes. **Ctrl+Tab** /
+  **Ctrl+Shift+Tab** move between tabs, and the strip scrolls with the mouse wheel.
 - **F5 / Ctrl+E** executes the selection, or the whole script when nothing is selected.
 - `GO` and `GO n` batch separators work. `GO` inside strings or comments is ignored.
 - A `DELETE` or `UPDATE` with no `WHERE` clause, or a `TRUNCATE TABLE`, asks before it runs and
@@ -285,6 +295,12 @@ Safety:
 
 Tools: `list_connections`, `list_databases`, `list_objects`, `describe_object`,
 `get_definition`, `run_query`, `get_active_query`, `open_query_tab`.
+
+`open_query_tab` returns the new tab's id. A script too long for Claude to write in one tool
+call (each call is limited by how much Claude can output at once) can be built up in parts: Claude
+opens the tab with the first part, then calls `open_query_tab` again with `append_to_tab` set to
+that id for each further part. Claude can only add to tabs it opened this way that are still
+open, never to your own tabs; if you've edited the tab in between, your edits are kept.
 
 ## Testing
 

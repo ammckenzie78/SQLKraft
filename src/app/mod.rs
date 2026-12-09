@@ -10,6 +10,7 @@ mod explorer_panel;
 mod icon_button;
 mod file_dialogs;
 mod file_browser;
+mod find;
 mod properties_pane;
 mod query_tab;
 mod restore_dialog;
@@ -48,6 +49,12 @@ const TOGGLE_RESULTS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAN
 const ZOOM_IN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals);
 const ZOOM_OUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus);
 const PROPERTIES: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F4);
+const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+const REPLACE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::H);
+const FIND_NEXT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F3);
+const FIND_PREV: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F3);
+const NEXT_TAB: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::Tab);
+const PREV_TAB: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Tab);
 
 /// A shortcut hint written with "Ctrl+", shown as "Cmd+" on macOS, where `Modifiers::COMMAND`
 /// is the Command key.
@@ -134,6 +141,12 @@ pub struct SqlKraftApp {
     updater: crate::update::Updater,
     /// Relaunch after installing the staged update on close.
     restart_after_update: bool,
+    /// The last Find text, to start the next tab's search with.
+    last_find: String,
+    /// The tab list's filter text.
+    tab_filter: String,
+    /// The tab the strip last scrolled into view.
+    tab_strip_shown: Option<u64>,
 }
 
 impl SqlKraftApp {
@@ -189,6 +202,9 @@ impl SqlKraftApp {
             designers: Vec::new(),
             updater: Default::default(),
             restart_after_update: false,
+            last_find: String::new(),
+            tab_filter: String::new(),
+            tab_strip_shown: None,
         };
         app.sync_claude_bridge();
         app.open_dialog(DialogPurpose::ObjectExplorer, info);
@@ -460,13 +476,48 @@ impl SqlKraftApp {
                 i.consume_shortcut(&PROPERTIES),
             )
         });
+        let (find, replace, find_prev, find_next, prev_tab, next_tab) = ctx.input_mut(|i| {
+            // Shift+ variants first: a shortcut without Shift also matches with it held.
+            let find_prev = i.consume_shortcut(&FIND_PREV);
+            let prev_tab = i.consume_shortcut(&PREV_TAB);
+            (
+                i.consume_shortcut(&FIND),
+                i.consume_shortcut(&REPLACE),
+                find_prev,
+                i.consume_shortcut(&FIND_NEXT),
+                prev_tab,
+                i.consume_shortcut(&NEXT_TAB),
+            )
+        });
         if self.dialog.is_some() {
             return;
         }
         if props {
             self.toggle_properties();
         }
+        if !self.tabs.is_empty() && (prev_tab || next_tab) {
+            let n = self.tabs.len();
+            self.active = if next_tab { (self.active + 1) % n } else { (self.active + n - 1) % n };
+            self.tabs[self.active].focus_editor = true;
+        }
         let a = self.active;
+        if let Some(tab) = self.tabs.get_mut(a) {
+            if find || replace {
+                let seed = find::seed_from_selection(tab);
+                tab.find.open(replace, seed, &self.last_find);
+            }
+            if find_next || find_prev {
+                if tab.find.query.is_empty() {
+                    tab.find.open(false, find::seed_from_selection(tab), &self.last_find);
+                } else {
+                    tab.find.open = true;
+                    find::find_next(tab, find_next);
+                }
+            }
+            if !tab.find.query.is_empty() {
+                self.last_find.clone_from(&tab.find.query);
+            }
+        }
         if exec {
             self.execute_tab(a, false);
         }

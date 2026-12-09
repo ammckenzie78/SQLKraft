@@ -11,6 +11,9 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
     let id = egui::Id::unique(("editor_text", tab.id));
     // Before the TextEdit, so the popup's keys never reach it.
     let keys = completion_popup::before_edit(ui.ctx(), id, &tab.completion);
+    let reveal = super::find::before_editor(ui.ctx(), id, tab);
+    let find_key = tab.find.highlight_key();
+    let find = &tab.find;
     let cache = &mut tab.highlight_cache;
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
         let text = buf.as_str();
@@ -18,12 +21,14 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             text.hash(&mut h);
+            find_key.hash(&mut h);
             h.finish()
         };
         let mut job = match cache {
             Some((h, s, d, job)) if *h == hash && *s == font_size && *d == dark => job.clone(),
             _ => {
-                let job = highlight(text, &font, dark);
+                let mut job = highlight(text, &font, dark);
+                find.paint_matches(&mut job, dark);
                 *cache = Some((hash, font_size, dark, job.clone()));
                 job
             }
@@ -62,6 +67,16 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
                 }
                 if output.response.response.has_focus() || output.response.response.clicked() {
                     tab.grid_has_focus = false;
+                }
+                if let Some((a, b)) = reveal {
+                    // The match may be off screen; the editor only scrolls to its own cursor
+                    // while it has the focus.
+                    let origin = output.galley_pos.to_vec2() - egui::vec2(output.galley.rect.left(), 0.0);
+                    let rect = output.galley.pos_from_cursor(egui::text::CCursor::new(a))
+                        .union(output.galley.pos_from_cursor(egui::text::CCursor::new(b)))
+                        .translate(origin)
+                        .expand(font_size);
+                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
                 tab.selection = output.cursor_range.map(|r| {
                     let (a, b) = (r.primary.index.0, r.secondary.index.0);

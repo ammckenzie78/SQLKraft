@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::headless::{Connection, Headless};
-use super::{ActiveQuery, Backend, ConnectionSummary, ExecOutput};
+use super::{ActiveQuery, Backend, ConnectionSummary, ExecOutput, OpenedTab};
 use crate::db::{Cell, ConnectionInfo, Repaint};
 use crate::sql::Batch;
 
@@ -44,7 +44,14 @@ pub struct GuiConnection {
 pub enum GuiCall {
     Connections(Sender<Vec<GuiConnection>>),
     ActiveQuery(Sender<Option<ActiveQuery>>),
-    OpenTab { connection: Option<String>, database: Option<String>, sql: String, reply: Sender<anyhow::Result<()>> },
+    /// Open a tab, or with `append_to` add to the end of one opened this way.
+    OpenTab {
+        connection: Option<String>,
+        database: Option<String>,
+        sql: String,
+        append_to: Option<u64>,
+        reply: Sender<anyhow::Result<OpenedTab>>,
+    },
     Log { tool: String, summary: String },
     ClientConnected,
     ClientDisconnected,
@@ -217,9 +224,15 @@ impl Backend for GuiBackend {
         self.ask(GuiCall::ActiveQuery)
     }
 
-    fn open_query_tab(&mut self, connection: Option<&str>, database: Option<&str>, sql: &str) -> anyhow::Result<()> {
+    fn open_query_tab(
+        &mut self,
+        connection: Option<&str>,
+        database: Option<&str>,
+        sql: &str,
+        append_to: Option<u64>,
+    ) -> anyhow::Result<OpenedTab> {
         let (connection, database, sql) = (connection.map(String::from), database.map(String::from), sql.to_string());
-        self.ask(|reply| GuiCall::OpenTab { connection, database, sql, reply })?
+        self.ask(|reply| GuiCall::OpenTab { connection, database, sql, append_to, reply })?
     }
 
     fn log(&mut self, tool: &str, summary: &str) {
