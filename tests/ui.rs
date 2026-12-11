@@ -483,6 +483,60 @@ fn live_delete_without_where_asks_before_running() {
     ui.wait_until("the server's error for the DELETE", Duration::from_secs(30), server_error);
 }
 
+/// Highlighting part of a commented-out line runs just the highlight, from F5 and from the
+/// toolbar's Execute button. The UPDATE has no WHERE, so the confirm prompt, which names the
+/// statement and its line, shows what would run without sending anything.
+#[test]
+fn live_execute_runs_only_the_highlighted_text() {
+    let info = live_or_skip!();
+    let mut ui = Ui::start(Settings::default());
+    ui.connect(&info);
+    ui.click("📝 New Query");
+    let update = "UPDATE dbo.NoSuchTable SET a = 1";
+    let sql = format!("SELECT 1\n-- {update}");
+    ui.harness.get_by_role(Role::MultilineTextInput).set_text_value_accesskit(&sql);
+    ui.harness.run_ok();
+    // Shift+Left from the end highlights the UPDATE but not the `-- ` before it.
+    let select_update = |ui: &mut Ui| {
+        ui.harness.get_by_role(Role::MultilineTextInput).focus();
+        ui.harness.run_ok();
+        ui.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::End);
+        for _ in 0..update.len() {
+            ui.harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+        }
+        ui.harness.run_ok();
+    };
+
+    select_update(&mut ui);
+    ui.harness.key_press(egui::Key::F5);
+    ui.harness.run_ok();
+    assert!(ui.has("⚠ Change every row?"), "F5 runs the highlighted UPDATE");
+    assert!(ui.has("Line 2: UPDATE dbo.NoSuchTable has no WHERE clause"));
+    ui.click("Cancel");
+
+    // A real click: the press and the release come in different frames.
+    select_update(&mut ui);
+    let at = ui.harness.get_by_label("▶ Execute").rect().center();
+    ui.harness.event(egui::Event::PointerMoved(at));
+    ui.harness.run_ok();
+    for pressed in [true, false] {
+        let button = egui::PointerButton::Primary;
+        ui.harness.event(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE });
+        ui.harness.run_ok();
+    }
+    assert!(ui.has("⚠ Change every row?"), "the Execute button runs the highlighted UPDATE");
+    assert!(ui.has("Line 2: UPDATE dbo.NoSuchTable has no WHERE clause"));
+    ui.click("Cancel");
+
+    // Opening the menu takes the focus from the editor, which drops its highlight.
+    select_update(&mut ui);
+    ui.click("Query");
+    ui.click(&keys("Execute\tF5"));
+    assert!(ui.has("⚠ Change every row?"), "Query > Execute runs the highlighted UPDATE");
+    assert!(ui.has("Line 2: UPDATE dbo.NoSuchTable has no WHERE clause"));
+    ui.click("Cancel");
+}
+
 /// Columns size themselves to their data (within limits), and a new run in the same tab
 /// re-sizes them instead of keeping the previous result set's widths.
 #[test]

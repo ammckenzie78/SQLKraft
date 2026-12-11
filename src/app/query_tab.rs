@@ -43,7 +43,8 @@ pub(super) struct QueryTab {
     pub(super) elapsed: Duration,
     pub(super) view: ResultView,
     pub(super) show_results: bool,
-    /// Char range of the editor selection as of the last frame.
+    /// Char range of the editor selection as of the last frame. Kept while the editor is
+    /// unfocused (e.g. a menu is open), so Execute still runs just the highlighted text.
     pub(super) selection: Option<(usize, usize)>,
     /// (grid index, row, col)
     pub(super) selected_cell: Option<(usize, usize, usize)>,

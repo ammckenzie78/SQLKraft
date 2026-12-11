@@ -1,5 +1,6 @@
 //! The SQL editor widget and its syntax highlighting.
 
+use eframe::egui::epaint::text::ByteIndex;
 use eframe::egui::{self, Color32, FontId, RichText, TextFormat, text::LayoutJob};
 
 use super::completion_popup::{self, CompletionOpts, MetaCache};
@@ -13,6 +14,9 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
     let keys = completion_popup::before_edit(ui.ctx(), id, &tab.completion);
     let reveal = super::find::before_editor(ui.ctx(), id, tab);
     let find_key = tab.find.highlight_key();
+    // Without the focus the TextEdit shows no selection, so the editor paints the kept one.
+    let focused = ui.memory(|m| m.has_focus(id));
+    let kept = tab.selection.filter(|(a, b)| !focused && a != b);
     let find = &tab.find;
     let cache = &mut tab.highlight_cache;
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -22,12 +26,16 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
             let mut h = std::collections::hash_map::DefaultHasher::new();
             text.hash(&mut h);
             find_key.hash(&mut h);
+            kept.hash(&mut h);
             h.finish()
         };
         let mut job = match cache {
             Some((h, s, d, job)) if *h == hash && *s == font_size && *d == dark => job.clone(),
             _ => {
                 let mut job = highlight(text, &font, dark);
+                if let Some((a, b)) = kept {
+                    paint_inactive_selection(&mut job, text, a, b, dark);
+                }
                 find.paint_matches(&mut job, dark);
                 *cache = Some((hash, font_size, dark, job.clone()));
                 job
@@ -78,16 +86,48 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
                         .expand(font_size);
                     ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
-                tab.selection = output.cursor_range.map(|r| {
+                if let Some(r) = output.cursor_range {
                     let (a, b) = (r.primary.index.0, r.secondary.index.0);
-                    (a.min(b), a.max(b))
-                });
+                    tab.selection = Some((a.min(b), a.max(b)));
+                } else if let Some((a, b)) = tab.selection {
+                    // Unfocused (a menu or another pane took the focus): egui drops the
+                    // highlight, but Execute must still run just the highlighted text, so keep
+                    // it, and hand it back to egui for when the focus returns by keyboard.
+                    let n = tab.text.chars().count();
+                    let (a, b) = (a.min(n), b.min(n));
+                    tab.selection = Some((a, b));
+                    let mut state = output.state.clone();
+                    let range = egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b));
+                    state.cursor.set_char_range(Some(range));
+                    state.store(ui.ctx(), id);
+                }
                 output
             })
             .inner
         })
         .inner;
     completion_popup::after_edit(ui, id, tab, &output, keys, meta, opts);
+}
+
+/// Greys the background of chars `a..b`: the selection, shown while the editor is unfocused.
+fn paint_inactive_selection(job: &mut LayoutJob, text: &str, a: usize, b: usize, dark: bool) {
+    let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
+    let (a, b) = (byte(a), byte(b));
+    let bg = if dark { Color32::from_gray(75) } else { Color32::from_gray(205) };
+    let mut sections = Vec::with_capacity(job.sections.len() + 2);
+    for s in std::mem::take(&mut job.sections) {
+        let (start, end) = (s.byte_range.start.0, s.byte_range.end.0);
+        let cuts = [start, a.clamp(start, end), b.clamp(start, end), end];
+        for w in cuts.windows(2).filter(|w| w[0] < w[1]) {
+            let mut piece = s.clone();
+            piece.byte_range = ByteIndex(w[0])..ByteIndex(w[1]);
+            if w[0] >= a && w[1] <= b {
+                piece.format.background = bg;
+            }
+            sections.push(piece);
+        }
+    }
+    job.sections = sections;
 }
 
 fn highlight(text: &str, font: &FontId, dark: bool) -> LayoutJob {
