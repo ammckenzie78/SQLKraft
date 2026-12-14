@@ -195,6 +195,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
+      actions: read # to list this run's artifacts before deploying
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -292,6 +293,24 @@ jobs:
         if: steps.key.outputs.present == 'true'
         with:
           path: site
+
+      # deploy-pages looks the artifact up right away and fails with "No artifacts named
+      # github-pages" when GitHub doesn't list it yet (seen on every try for v0.5.0). Wait until
+      # the run's artifact list shows it, then give the service a little longer.
+      - name: Wait for the Pages artifact to be listed
+        if: steps.key.outputs.present == 'true'
+        run: |
+          for i in $(seq 1 24); do
+            n=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+              --jq '[.artifacts[] | select(.name == "github-pages")] | length')
+            if [ "$n" -ge 1 ]; then
+              echo "github-pages is listed after ~$((i * 5)) s"
+              sleep 20
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::warning::github-pages still not listed after 2 minutes; trying the deploy anyway."
 
       - id: deploy
         if: steps.key.outputs.present == 'true'
