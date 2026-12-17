@@ -115,12 +115,16 @@ fn value_suggestions_on_a_large_table_sample_and_walk_the_index() {
     assert_eq!(size(&kind), values::Size { rows: 300_000, indexed: true });
     assert_eq!(size(&plain), values::Size { rows: 300_000, indexed: false });
 
-    let cap = 10_000;
+    // A third of the pages (still sampled: under half the table). A small sample can miss the
+    // 50,000 TCLEARNING rows, which sit together at the end; this one practically never does.
+    let cap = 100_000;
+    let q = values::value_query(&kind, "tc", cap, size(&kind));
+    assert!(q.contains("TABLESAMPLE (100000 ROWS)") && q.contains("WHILE"), "sampled and walked: {q}");
     let names = |t: &Target, typed: &str| -> Vec<String> {
         let q = values::value_query(t, typed, cap, size(t));
         values::from_rows(&f.fetch(&q)).into_iter().map(|v| v.value.unwrap_or("NULL".into())).collect()
     };
-    // The first 10,000 rows hold only COMMON; the sample reaches TCLEARNING further on.
+    // The first 100,000 rows hold only COMMON; the sample reaches TCLEARNING further on.
     let got = names(&plain, "tc");
     assert_eq!(got.first().map(String::as_str), Some("TCLEARNING"), "{got:?}");
     // The index walk finds TCRARE (3 rows in 300,000) whether or not the sample did.
