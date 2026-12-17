@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot::{self, error::TryRecvError};
 
-use crate::completion::values::{self, LIMIT, Target, Value};
+use crate::completion::values::{self, LIMIT, Size, Target, Value};
 use crate::db::{ConnectionInfo, FetchResult, Repaint, Session};
 
 pub(super) const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -76,8 +76,8 @@ pub(super) struct Offer {
 pub(super) struct ValueCache {
     rt: tokio::runtime::Handle,
     repaint: Repaint,
-    /// Row counts from `sys.partitions`.
-    sizes: HashMap<TableKey, u64>,
+    /// Row counts from `sys.partitions` and whether the column leads an index.
+    sizes: HashMap<ColKey, Size>,
     found: HashMap<ColKey, Vec<Found>>,
     running: Option<Running>,
     /// The lookup wanted and since when (for the typing pause).
@@ -98,7 +98,7 @@ impl ValueCache {
     }
 
     pub(super) fn forget_connection(&mut self, conn: &str) {
-        self.sizes.retain(|k, _| k.0 != conn);
+        self.sizes.retain(|k, _| k.0.0 != conn);
         self.found.retain(|k, _| k.0.0 != conn);
         if self.running.as_ref().is_some_and(|r| r.want.key.0.0 == conn) {
             self.running = None;
@@ -120,11 +120,11 @@ impl ValueCache {
         opts: &ValueOpts,
     ) -> Offer {
         let tk = table_key(&super::conn_key(info), target);
-        let key: ColKey = (tk.clone(), target.column.name.to_lowercase());
+        let key: ColKey = (tk, target.column.name.to_lowercase());
         let typed_l = typed.to_lowercase();
-        let size = self.sizes.get(&tk).copied();
-        let approximate = size.is_some_and(|n| n > opts.scan_rows);
-        if !explicit && size.is_some_and(|n| n > opts.auto_max_table_rows) {
+        let size = self.sizes.get(&key).copied();
+        let approximate = size.is_some_and(|s| s.rows > opts.scan_rows);
+        if !explicit && size.is_some_and(|s| s.rows > opts.auto_max_table_rows) {
             return Offer::default();
         }
         if invoked && let Some(list) = self.found.get_mut(&key) {
@@ -165,7 +165,9 @@ impl ValueCache {
             // A newer lookup replaces a running one; dropping its session closes it.
             let session = Session::spawn(&self.rt, info.with_database("master"), self.repaint.clone());
             let stage = match size {
-                Some(_) => Stage::Values(session.fetch_within(values::value_query(target, &want.typed, opts.scan_rows), TIMEOUT)),
+                Some(size) => {
+                    Stage::Values(session.fetch_within(values::value_query(target, &want.typed, opts.scan_rows, size), TIMEOUT))
+                }
                 None => Stage::Size(session.fetch_within(values::size_query(target), TIMEOUT)),
             };
             self.running = Some(Running {
@@ -204,10 +206,10 @@ impl ValueCache {
         let Some(mut run) = self.running.take() else { return };
         match (&run.stage, result) {
             (Stage::Size(_), Ok(rows)) => {
-                let n = rows.first().and_then(|r| r.first().cloned().flatten()).and_then(|n| n.parse().ok()).unwrap_or(0);
-                self.sizes.insert(run.want.key.0.clone(), n);
-                if run.explicit || n <= run.auto_max {
-                    let q = values::value_query(&run.target, &run.want.typed, run.cap);
+                let size = values::size_from_rows(&rows);
+                self.sizes.insert(run.want.key.clone(), size);
+                if run.explicit || size.rows <= run.auto_max {
+                    let q = values::value_query(&run.target, &run.want.typed, run.cap, size);
                     run.stage = Stage::Values(run.session.fetch_within(q, TIMEOUT));
                     self.running = Some(run);
                 }

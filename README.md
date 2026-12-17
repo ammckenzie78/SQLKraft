@@ -88,7 +88,12 @@ desktop app, a single binary with no .NET or ODBC, and it runs on Linux, Windows
   - It only starts after a ~300 ms pause in typing (or at once on Ctrl+Space), one lookup at
     a time.
   - It reads at most `value_scan_rows` rows (settings file, default 200,000). Beyond that the
-    counts come from a sample and are shown as approximate (`~1,204`).
+    counts come from a sample and are shown as approximate (`~1,204`). On large tables the
+    sample is a `TABLESAMPLE` of pages from all over the table, not its first rows, so values
+    that only appear in newer rows are still found. When the column is the first key of an
+    index, its distinct values are also walked through the index, one seek each (from what you
+    typed, up to 200 values), so values starting with what you typed show up even when they
+    are too rare for the sample; those have no count next to them.
   - `SET LOCK_TIMEOUT 1000` and a 5-second query timeout: it never waits behind writers or
     runs long. A failed lookup is retried on Ctrl+Space.
   - Tables with more than `value_auto_max_table_rows` rows (from `sys.partitions`, default

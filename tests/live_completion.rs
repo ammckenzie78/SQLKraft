@@ -35,7 +35,7 @@ fn value_suggestions_rank_match_escape_and_cap() {
     assert_eq!((t.db.as_str(), t.table.as_str(), t.column.name.as_str()), (f.db.as_str(), "Places", "City"));
 
     let lookup_values = |t: &Target, typed: &str, cap: u64| -> Vec<Value> {
-        values::from_rows(&f.fetch(&values::value_query(t, typed, cap)))
+        values::from_rows(&f.fetch(&values::value_query(t, typed, cap, values::Size { rows: 27, indexed: false })))
     };
     let names = |v: &[Value]| -> Vec<String> { v.iter().map(|v| v.value.clone().unwrap_or("NULL".into())).collect() };
 
@@ -69,14 +69,70 @@ fn value_suggestions_rank_match_escape_and_cap() {
     assert_eq!(code_items.iter().map(|i| (i.insert.as_str(), i.detail.as_str())).collect::<Vec<_>>(), [("'wi'", "27")]);
 
     // The row cap: only 10 rows are read, so the counts are a sample, marked approximate.
-    let rows: u64 = f.fetch(&values::size_query(&t))[0][0].clone().unwrap().parse().unwrap();
-    assert_eq!(rows, 27);
+    let size = values::size_from_rows(&f.fetch(&values::size_query(&t)));
+    assert_eq!(size, values::Size { rows: 27, indexed: false });
+    let rows = size.rows;
     let sample = lookup_values(&t, "", 10);
     assert_eq!(sample.iter().map(|v| v.count).sum::<u64>(), 10, "{sample:?}");
     let cap = 10;
     let approximate = rows > cap;
     let items = values::items(&values::rank(&sample, ""), &t, &spot, approximate);
     assert!(items.iter().all(|i| i.detail.starts_with('~')), "{items:?}");
+}
+
+/// A large table whose rows are ordered so its first rows lack the values asked for (like an
+/// activity table clustered on a customer ID): the sample spans the whole table, and on an
+/// indexed column the walk finds even values too rare for the sample.
+#[test]
+fn value_suggestions_on_a_large_table_sample_and_walk_the_index() {
+    let f = Fixture::new(live_or_skip!());
+    f.seed(
+        &f.db,
+        "CREATE TABLE dbo.Activity (Id int IDENTITY PRIMARY KEY CLUSTERED, Kind varchar(20) NOT NULL, \
+         Plain varchar(20) NOT NULL, Pad char(200) NOT NULL DEFAULT '')
+         GO
+         WITH n AS (SELECT TOP (300000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i \
+         FROM sys.all_columns a CROSS JOIN sys.all_columns b) \
+         INSERT dbo.Activity (Kind, Plain) \
+         SELECT k, k FROM (SELECT CASE WHEN i <= 250000 THEN 'COMMON' WHEN i <= 299997 THEN 'TCLEARNING' \
+         ELSE 'TCRARE' END AS k FROM n) AS x
+         GO
+         CREATE INDEX IX_Activity_Kind ON dbo.Activity (Kind)",
+    );
+    let [schemas, objects, columns, params] = Catalog::queries(&f.db).map(|q| f.fetch(&q));
+    let cat = Catalog::from_rows(schemas, objects, columns, params);
+    let dbs = vec![f.db.clone()];
+    let lookup = |db: &str| db.eq_ignore_ascii_case(&f.db).then_some(&cat);
+    let meta = Metadata { current_db: &f.db, databases: &dbs, catalog: &lookup };
+    let target = |text: &str| {
+        let spot = values::spot(text, text.len()).expect("a value spot");
+        let Resolved::Column(t) = values::resolve(&spot, &meta) else { panic!("not resolved: {text}") };
+        t
+    };
+    let kind = target("SELECT * FROM dbo.Activity WHERE Kind = 'tc");
+    let plain = target("SELECT * FROM dbo.Activity WHERE Plain = 'tc");
+    let size = |t: &Target| values::size_from_rows(&f.fetch(&values::size_query(t)));
+    assert_eq!(size(&kind), values::Size { rows: 300_000, indexed: true });
+    assert_eq!(size(&plain), values::Size { rows: 300_000, indexed: false });
+
+    let cap = 10_000;
+    let names = |t: &Target, typed: &str| -> Vec<String> {
+        let q = values::value_query(t, typed, cap, size(t));
+        values::from_rows(&f.fetch(&q)).into_iter().map(|v| v.value.unwrap_or("NULL".into())).collect()
+    };
+    // The first 10,000 rows hold only COMMON; the sample reaches TCLEARNING further on.
+    let got = names(&plain, "tc");
+    assert_eq!(got.first().map(String::as_str), Some("TCLEARNING"), "{got:?}");
+    // The index walk finds TCRARE (3 rows in 300,000) whether or not the sample did.
+    assert_eq!(names(&kind, "tc"), ["TCLEARNING", "TCRARE"]);
+    assert_eq!(names(&kind, "TCR"), ["TCRARE"]);
+    let mut all = names(&kind, "");
+    all.sort();
+    assert_eq!(all, ["COMMON", "TCLEARNING", "TCRARE"]);
+    // Contains matches still come from the sample (the walk only follows the prefix).
+    assert!(names(&kind, "learn").contains(&"TCLEARNING".to_string()));
+    // The lookup can run again on the same session (its temp table is gone or replaced).
+    assert_eq!(names(&kind, "tcr"), ["TCRARE"]);
 }
 
 /// The catalog queries name the database themselves: the fixture session stays in its login's
