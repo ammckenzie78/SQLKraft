@@ -430,6 +430,11 @@ pub(super) fn after_edit(
     }
 }
 
+/// Closes the popup (while the editor has several carets, which it doesn't complete for).
+pub(super) fn dismiss(st: &mut CompletionState) {
+    close(st);
+}
+
 fn close(st: &mut CompletionState) {
     st.active = false;
     st.visible = false;

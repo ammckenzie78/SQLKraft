@@ -48,6 +48,15 @@ desktop app, a single binary with no .NET or ODBC, and it runs on Linux, Windows
 - T-SQL syntax highlighting and line numbers.
 - **Ctrl+F** finds in the script (match case, whole word), highlighting every match; Enter / F3
   goes to the next, Shift+Enter / Shift+F3 to the previous. **Ctrl+H** adds Replace and Replace All.
+- Multi-line editing, as in Visual Studio:
+  - **Alt+drag** or **Shift+Alt+arrows** make a box (column) selection; typing, Backspace,
+    Delete, cut, copy and paste work on every line of it (a paste with one line per row gives
+    each row its line). Short lines are padded with spaces, so the column stays straight.
+  - **Ctrl+Alt+click** adds a caret. **Shift+Alt+.** selects the word at the caret, then adds
+    its next match; **Shift+Alt+;** selects every match. **Esc** goes back to one caret.
+  - **Alt+Up / Alt+Down** move the selected lines, **Ctrl+D** duplicates the line or selection,
+    **Tab / Shift+Tab** indent and outdent the selected lines, and **Ctrl+K Ctrl+C** /
+    **Ctrl+K Ctrl+U** comment and uncomment them with `--`.
 - Tabs say what they hold: a saved file shows its name; an unsaved script shows a leading `--`
   comment if it starts with one, else its first statement (`SELECT Orders`, `UPDATE Customers`,
   `EXEC usp_Load`), so `SQLQuery7.sql` is only for empty tabs. `*` marks unsaved changes.

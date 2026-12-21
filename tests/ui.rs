@@ -1063,3 +1063,130 @@ UPDATE Orders SET x = 1", "Enter opens the first match");
 fn keys(text: &str) -> String {
     if cfg!(target_os = "macos") { text.replace("Ctrl+", "Cmd+") } else { text.to_owned() }
 }
+
+/// Opens `text` in a new tab and puts the caret at its start.
+fn edit(ui: &mut Ui, text: &str) {
+    ui.click("Cancel");
+    ui.open_file("multi.sql", text);
+    ui.harness.get_by_role(Role::MultilineTextInput).focus();
+    ui.harness.run_ok();
+    // Select all, then Left: the caret at the very start.
+    press(ui, egui::Modifiers::COMMAND, egui::Key::A, 1);
+    press(ui, egui::Modifiers::NONE, egui::Key::ArrowLeft, 1);
+}
+
+fn press(ui: &mut Ui, modifiers: egui::Modifiers, key: egui::Key, times: usize) {
+    for _ in 0..times {
+        ui.harness.key_press_modifiers(modifiers, key);
+        ui.harness.run_ok();
+    }
+}
+
+fn type_in_editor(ui: &mut Ui, text: &str) {
+    ui.harness.get_by_role(Role::MultilineTextInput).type_text(text);
+    ui.harness.run_ok();
+}
+
+const SHIFT_ALT: egui::Modifiers = egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE };
+
+/// Shift+Alt+arrows make a box selection, like Visual Studio; typing goes on every line of it,
+/// and Esc goes back to one caret.
+#[test]
+fn box_selection_types_on_every_line() {
+    let mut ui = Ui::start(Settings::default());
+    edit(&mut ui, "SELECT a\nSELECT b\nSELECT c\nSELECT d");
+    press(&mut ui, SHIFT_ALT, egui::Key::ArrowDown, 2);
+    type_in_editor(&mut ui, "--");
+    assert_eq!(ui.editor_text(), "--SELECT a\n--SELECT b\n--SELECT c\nSELECT d");
+
+    // A box with width: columns 2..8 of the same lines.
+    press(&mut ui, SHIFT_ALT, egui::Key::ArrowRight, 6);
+    type_in_editor(&mut ui, "PRINT");
+    assert_eq!(ui.editor_text(), "--PRINT a\n--PRINT b\n--PRINT c\nSELECT d");
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::Backspace, 5);
+    assert_eq!(ui.editor_text(), "-- a\n-- b\n-- c\nSELECT d");
+
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::Escape, 1);
+    type_in_editor(&mut ui, "x");
+    assert_eq!(ui.editor_text(), "-- a\n-- b\n--x c\nSELECT d", "one caret again, where the box's moving corner was");
+}
+
+/// Shift+Alt+. selects the word at the caret, then adds its next match; Ctrl+Alt+click adds a
+/// caret; Alt+drag makes a box with the mouse.
+#[test]
+fn several_carets_from_matches_and_the_mouse() {
+    let mut ui = Ui::start(Settings::default());
+    edit(&mut ui, "SELECT id, name, id FROM t WHERE id > 0");
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::ArrowRight, 8);
+    press(&mut ui, SHIFT_ALT, egui::Key::Period, 2);
+    type_in_editor(&mut ui, "x");
+    assert_eq!(ui.editor_text(), "SELECT x, name, x FROM t WHERE id > 0", "only the first two matches");
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::Escape, 1);
+
+    // Alt+drag from the start of line 1 down into line 3: a column of carets at column 0.
+    ui.harness.get_by_role(Role::MultilineTextInput).focus();
+    ui.harness.run_ok();
+    press(&mut ui, egui::Modifiers::COMMAND, egui::Key::A, 1);
+    type_in_editor(&mut ui, "a\nb\nc\nd");
+    let rect = ui.harness.get_by_role(Role::MultilineTextInput).rect();
+    let row = ui.harness.ctx.fonts_mut(|f| f.row_height(&egui::FontId::monospace(Settings::default().editor_font_size)));
+    // In the TextEdit's left margin, so column 0; its top margin is 2 points.
+    let (x, y) = (rect.left() + 1.0, rect.top() + 2.0 + row * 0.5);
+    let alt = egui::Modifiers::ALT;
+    ui.harness.event(egui::Event::ModifiersChanged(alt));
+    ui.harness.hover_at(egui::pos2(x, y));
+    ui.harness.run_ok();
+    ui.harness.event(egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed: true, modifiers: alt });
+    ui.harness.run_ok();
+    ui.harness.hover_at(egui::pos2(x, y + row * 2.0));
+    ui.harness.run_ok();
+    ui.harness.event(egui::Event::PointerButton { pos: egui::pos2(x, y + row * 2.0), button: egui::PointerButton::Primary, pressed: false, modifiers: alt });
+    ui.harness.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    ui.harness.run_ok();
+    type_in_editor(&mut ui, "> ");
+    assert_eq!(ui.editor_text(), "> a\n> b\n> c\nd");
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::Escape, 1);
+
+    // Ctrl+Alt+click on line 4 adds a caret to the one at the end of line 3.
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::End, 1);
+    let ctrl_alt = egui::Modifiers { alt: true, ctrl: true, command: !cfg!(target_os = "macos"), ..egui::Modifiers::NONE };
+    let at = egui::pos2(rect.right() - 4.0, y + row * 3.0);
+    ui.harness.event(egui::Event::ModifiersChanged(ctrl_alt));
+    ui.harness.hover_at(at);
+    ui.harness.run_ok();
+    ui.harness.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl_alt });
+    ui.harness.run_ok();
+    ui.harness.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: ctrl_alt });
+    ui.harness.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    ui.harness.run_ok();
+    type_in_editor(&mut ui, ";");
+    assert_eq!(ui.editor_text(), "> a\n> b\n> c;\nd;");
+}
+
+/// Alt+Up/Down move lines, Ctrl+D duplicates, Tab / Shift+Tab indent the selected lines, and
+/// Ctrl+K Ctrl+C / Ctrl+K Ctrl+U comment and uncomment them.
+#[test]
+fn line_commands_in_the_editor() {
+    let mut ui = Ui::start(Settings::default());
+    edit(&mut ui, "FROM t\nSELECT *");
+    let alt = egui::Modifiers::ALT;
+    press(&mut ui, alt, egui::Key::ArrowDown, 1);
+    assert_eq!(ui.editor_text(), "SELECT *\nFROM t");
+    press(&mut ui, egui::Modifiers::COMMAND, egui::Key::D, 1);
+    assert_eq!(ui.editor_text(), "SELECT *\nFROM t\nFROM t");
+    press(&mut ui, alt, egui::Key::ArrowUp, 2);
+    assert_eq!(ui.editor_text(), "FROM t\nSELECT *\nFROM t", "the copy moved up, the caret with it");
+
+    press(&mut ui, egui::Modifiers::COMMAND, egui::Key::A, 1);
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::Tab, 1);
+    assert_eq!(ui.editor_text(), "\tFROM t\n\tSELECT *\n\tFROM t");
+    press(&mut ui, egui::Modifiers::SHIFT, egui::Key::Tab, 1);
+    assert_eq!(ui.editor_text(), "FROM t\nSELECT *\nFROM t");
+
+    press(&mut ui, egui::Modifiers::COMMAND, egui::Key::K, 1);
+    press(&mut ui, egui::Modifiers::COMMAND, egui::Key::C, 1);
+    assert_eq!(ui.editor_text(), "--FROM t\n--SELECT *\n--FROM t");
+    press(&mut ui, egui::Modifiers::COMMAND, egui::Key::K, 1);
+    press(&mut ui, egui::Modifiers::COMMAND, egui::Key::U, 1);
+    assert_eq!(ui.editor_text(), "FROM t\nSELECT *\nFROM t");
+}
