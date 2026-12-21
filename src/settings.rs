@@ -42,6 +42,8 @@ pub struct Settings {
     pub show_properties: bool,
     /// Ask before running `DELETE` / `UPDATE` without `WHERE`, or `TRUNCATE TABLE`.
     pub confirm_unfiltered_writes: bool,
+    /// Which releases the Windows build checks for on startup and installs on close.
+    pub update_channel: crate::update::UpdateChannel,
     /// Object Explorer's Databases filter, per server name (lower case).
     pub db_filters: std::collections::BTreeMap<String, DbFilter>,
 }
@@ -63,6 +65,7 @@ impl Default for Settings {
             recent_folders: Default::default(),
             show_properties: false,
             confirm_unfiltered_writes: true,
+            update_channel: Default::default(),
             db_filters: Default::default(),
         }
     }
