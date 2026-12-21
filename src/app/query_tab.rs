@@ -53,6 +53,8 @@ pub(super) struct QueryTab {
     pub(super) focus_editor: bool,
     pub(super) completion: CompletionState,
     pub(super) find: super::find::FindState,
+    /// Box selection and multiple carets in the editor.
+    pub(super) multi: super::multi_caret::MultiCaret,
     /// [`sql::summarize`] of the text, keyed by a hash of the part it reads.
     summary_cache: Option<(u64, Option<String>)>,
 }
@@ -85,6 +87,7 @@ impl QueryTab {
             focus_editor: true,
             completion: CompletionState::default(),
             find: Default::default(),
+            multi: Default::default(),
             summary_cache: None,
         }
     }

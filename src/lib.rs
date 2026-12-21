@@ -11,6 +11,7 @@ pub mod explorer;
 pub mod icons;
 pub mod maintenance;
 pub mod mcp;
+pub mod multiedit;
 pub mod scripting;
 pub mod properties;
 pub mod safety;

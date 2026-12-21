@@ -8,6 +8,7 @@ mod dialogs;
 mod editor;
 mod explorer_panel;
 mod icon_button;
+mod multi_caret;
 mod file_dialogs;
 mod file_browser;
 mod find;

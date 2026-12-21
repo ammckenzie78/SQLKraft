@@ -4,6 +4,7 @@ use eframe::egui::epaint::text::ByteIndex;
 use eframe::egui::{self, Color32, FontId, RichText, TextFormat, text::LayoutJob};
 
 use super::completion_popup::{self, CompletionOpts, MetaCache};
+use super::multi_caret;
 use super::query_tab::QueryTab;
 use crate::sql::{self, Tok};
 
@@ -13,6 +14,8 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
     // Before the TextEdit, so the popup's keys never reach it.
     let keys = completion_popup::before_edit(ui.ctx(), id, &tab.completion);
     let reveal = super::find::before_editor(ui.ctx(), id, tab);
+    multi_caret::leave_for_egui_keys(ui.ctx(), id, &tab.text, &mut tab.multi);
+    multi_caret::before_edit(ui.ctx(), id, &mut tab.text, &mut tab.multi);
     let find_key = tab.find.highlight_key();
     // Without the focus the TextEdit shows no selection, so the editor paints the kept one.
     let focused = ui.memory(|m| m.has_focus(id));
@@ -59,6 +62,9 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
                     egui::Label::new(RichText::new(gutter).font(font.clone()).color(Color32::from_gray(120)))
                         .selectable(false),
                 );
+                let look = multi_caret::hide_egui_cursor(ui, &tab.multi);
+                // Below the text: the selections of the extra carets.
+                let under = ui.painter().add(egui::Shape::Noop);
                 let output = egui::TextEdit::multiline(&mut tab.text)
                     .id(id)
                     .code_editor()
@@ -86,7 +92,10 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
                         .expand(font_size);
                     ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
-                if let Some(r) = output.cursor_range {
+                multi_caret::after_edit(ui, id, &tab.text, &mut tab.multi, &output, &font, look, tab.selection, under);
+                if let Some(r) = tab.multi.primary_range() {
+                    tab.selection = Some(r);
+                } else if let Some(r) = output.cursor_range {
                     let (a, b) = (r.primary.index.0, r.secondary.index.0);
                     tab.selection = Some((a.min(b), a.max(b)));
                 } else if let Some((a, b)) = tab.selection {
@@ -106,7 +115,11 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
             .inner
         })
         .inner;
-    completion_popup::after_edit(ui, id, tab, &output, keys, meta, opts);
+    if tab.multi.active() {
+        completion_popup::dismiss(&mut tab.completion);
+    } else {
+        completion_popup::after_edit(ui, id, tab, &output, keys, meta, opts);
+    }
 }
 
 /// Greys the background of chars `a..b`: the selection, shown while the editor is unfocused.
