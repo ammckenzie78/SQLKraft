@@ -150,6 +150,12 @@ impl Ui {
             self.harness.run_ok();
             self.click(info.auth.label());
         }
+        let encrypt = sqlkraft::db::Encrypt::default();
+        if info.encrypt != encrypt {
+            self.harness.get(By::new().role(Role::ComboBox).value(encrypt.label())).click();
+            self.harness.run_ok();
+            self.click(info.encrypt.label());
+        }
         self.harness.get_by_label("Connect").click();
         self.harness.step();
 
