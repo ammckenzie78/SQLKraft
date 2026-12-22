@@ -22,6 +22,7 @@ use std::io::{BufRead, Write};
 use serde_json::{Value, json};
 
 use crate::db::{Cell, ColumnMeta};
+use crate::engine::Engine;
 
 /// The newest protocol revision this server implements. Older clients get their own version
 /// echoed back, as the spec allows.
@@ -33,6 +34,8 @@ pub struct ConnectionSummary {
     /// What tools take as `connection`.
     pub name: String,
     pub server: String,
+    /// `SQL Server` or `PostgreSQL`: which SQL dialect to write.
+    pub engine: &'static str,
     pub login: String,
     /// `SERVERPROPERTY('ProductVersion')`, when connected.
     pub version: String,
@@ -84,6 +87,17 @@ pub struct OpenedTab {
 /// Where the tools get their data. All calls block; the server handles one request at a time.
 pub trait Backend {
     fn connections(&mut self) -> Vec<ConnectionSummary>;
+
+    /// Which SQL dialect `connection` speaks.
+    fn engine(&mut self, _connection: &str) -> Engine {
+        Engine::SqlServer
+    }
+
+    /// Like [`Backend::fetch`], in database `database`: a PostgreSQL connection sees only the
+    /// one it is connected to.
+    fn fetch_in(&mut self, connection: &str, _database: Option<&str>, sql: &str) -> anyhow::Result<Vec<Vec<Cell>>> {
+        self.fetch(connection, sql)
+    }
 
     /// First result set of `sql`, run through the Object Explorer path of `connection`.
     fn fetch(&mut self, connection: &str, sql: &str) -> anyhow::Result<Vec<Vec<Cell>>>;

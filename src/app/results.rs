@@ -270,7 +270,11 @@ fn result_grid(
         for c in &grid.columns {
             header.col(|ui| {
                 let name = if c.name.is_empty() { "(No column name)" } else { &c.name };
-                ui.strong(name).on_hover_text(&c.type_name);
+                let r = ui.strong(name);
+                // PostgreSQL's results come without their types.
+                if !c.type_name.is_empty() {
+                    r.on_hover_text(&c.type_name);
+                }
             });
         }
     })

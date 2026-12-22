@@ -2,7 +2,7 @@
 name = "sqlkraft"
 version = "0.6.0"
 edition = "2024"
-description = "A SQL Server management studio for Linux (and everywhere else), written in Rust"
+description = "A SQL Server and PostgreSQL management studio for Linux (and everywhere else), written in Rust"
 license = "MIT"
 repository = "https://github.com/ammckenzie78/SQLKraft"
 readme = "README.md"
@@ -18,7 +18,7 @@ priority = "optional"
 depends = "$auto, libxkbcommon0, libgl1, libx11-6 | libwayland-client0"
 recommends = "xdg-desktop-portal"
 extended-description = """\
-A SQL Server management studio in the spirit of SSMS: Object Explorer, tabbed \
+A SQL Server and PostgreSQL management studio in the spirit of SSMS: Object Explorer, tabbed \
 query windows with syntax highlighting, multiple result grids, a Messages tab, \
 query cancel and CSV export. Native, single binary, no .NET or ODBC needed."""
 assets = [
@@ -43,9 +43,12 @@ egui_extras = "0.37.0"
 futures-util = "0.3.34"
 rfd = "0.18.0"
 rust_decimal = "1.43.0"
+rustls-native-certs = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
+tokio-postgres = "0.7.17"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7.20", features = ["compat"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

@@ -8,7 +8,8 @@ use anyhow::{Context as _, anyhow, bail};
 
 use super::{Backend, ConnectionSummary, ExecOutput};
 use crate::db::{Cell, ConnectionInfo, Event, MsgKind, Session};
-use crate::sql::{Batch, quote_ident};
+use crate::engine::Engine;
+use crate::sql::Batch;
 
 /// How long a query may run before it is cancelled.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -21,6 +22,8 @@ pub struct Connection {
 
 struct Open {
     session: Session,
+    /// The database it connected to.
+    database: String,
     version: String,
     edition: i32,
     login: String,
@@ -95,7 +98,7 @@ impl Headless {
             };
             self.open.insert(
                 name.to_string(),
-                Open { session, version: facts.product_version, edition: facts.engine_edition, login: facts.login },
+                Open { session, database: facts.database, version: facts.product_version, edition: facts.engine_edition, login: facts.login },
             );
         }
         Ok(self.open.get_mut(name).unwrap())
@@ -107,9 +110,13 @@ fn is_deadlock(e: &anyhow::Error) -> bool {
     text.contains("Msg 1205,") || text.contains("code: 1205") || text.contains("deadlock victim")
 }
 
-/// `server (login)`, the name tools use for a connection.
+/// `server (login)`, the name tools use for a connection. PostgreSQL ones say so, as the same
+/// host can run both.
 pub fn connection_name(info: &ConnectionInfo) -> String {
-    format!("{} ({})", info.server, info.display_user())
+    match info.engine {
+        Engine::SqlServer => format!("{} ({})", info.server, info.display_user()),
+        e => format!("{} ({}, {})", info.server, info.display_user(), e.label()),
+    }
 }
 
 impl Backend for Headless {
@@ -121,6 +128,7 @@ impl Backend for Headless {
                 ConnectionSummary {
                     name: c.name.clone(),
                     server: c.info.server.clone(),
+                    engine: c.info.engine.label(),
                     login: open.map(|o| o.login.clone()).unwrap_or_else(|| c.info.display_user()),
                     version: open.map(|o| o.version.clone()).unwrap_or_default(),
                     writes_allowed: c.writes_allowed,
@@ -129,13 +137,21 @@ impl Backend for Headless {
             .collect()
     }
 
+    fn engine(&mut self, connection: &str) -> Engine {
+        self.conns.iter().find(|c| c.name == connection).map(|c| c.info.engine).unwrap_or_default()
+    }
+
     fn fetch(&mut self, connection: &str, sql: &str) -> anyhow::Result<Vec<Vec<Cell>>> {
+        self.fetch_in(connection, None, sql)
+    }
+
+    fn fetch_in(&mut self, connection: &str, database: Option<&str>, sql: &str) -> anyhow::Result<Vec<Vec<Cell>>> {
         let rt = self.rt.handle().clone();
         // Catalog reads can lose a deadlock to concurrent CREATE/DROP DATABASE (error 1205);
         // they change nothing, so retrying is safe.
         for attempt in 1.. {
             let open = self.session(connection)?;
-            let rx = open.session.fetch(sql);
+            let rx = open.session.fetch_in(database, sql);
             let reply = rt
                 .block_on(async { tokio::time::timeout(QUERY_TIMEOUT, rx).await })
                 .map_err(|_| anyhow!("Query timed out"))?
@@ -154,12 +170,13 @@ impl Backend for Headless {
         let open = self.session(connection)?;
         let session = &mut open.session;
         while session.events.try_recv().is_ok() {}
-        let mut all = Vec::new();
-        if let Some(db) = database {
-            all.push(Batch { text: format!("USE {}", quote_ident(db)), start_line: 0, repeat: 1 });
+        // An earlier query may have left a PostgreSQL connection in another database, which its
+        // queries can't name, so go back to the first.
+        let initial = (session.info.engine == Engine::Postgres).then_some(open.database.as_str());
+        match database.or(initial) {
+            Some(db) => session.execute_in(db, batches),
+            None => session.execute(batches),
         }
-        all.extend(batches);
-        session.execute(all);
         collect(session, max_rows)
     }
 

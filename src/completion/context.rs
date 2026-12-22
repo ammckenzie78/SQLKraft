@@ -2,7 +2,8 @@
 
 use std::ops::Range;
 
-use crate::sql::{self, Tok};
+use crate::engine::Engine;
+use crate::sql::Tok;
 
 
 /// What kind of thing belongs where the caret is.
@@ -58,6 +59,7 @@ impl TableRef {
 /// Where the caret is, as far as completion cares.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Context {
+    pub engine: Engine,
     /// Byte range of the whole word under the caret; accepting replaces it.
     pub word: Range<usize>,
     /// The part of the word before the caret, unquoted: what is matched.
@@ -116,7 +118,7 @@ pub fn unquote(s: &str) -> String {
     if let Some(inner) = s.strip_prefix('[') {
         inner.strip_suffix(']').unwrap_or(inner).replace("]]", "]")
     } else if let Some(inner) = s.strip_prefix('"') {
-        inner.strip_suffix('"').unwrap_or(inner).to_string()
+        inner.strip_suffix('"').unwrap_or(inner).replace("\"\"", "\"")
     } else {
         s.to_string()
     }
@@ -144,7 +146,7 @@ fn is_go(text: &str, t: &T) -> bool {
 
 const STATEMENT_START: &[&str] = &[
     "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "DECLARE", "IF", "WHILE", "EXEC",
-    "EXECUTE", "USE", "PRINT", "RETURN", "TRUNCATE", "BEGIN", "GRANT", "DENY", "REVOKE",
+    "EXECUTE", "USE", "PRINT", "RETURN", "TRUNCATE", "BEGIN", "GRANT", "DENY", "REVOKE", "CALL",
 ];
 
 /// Statement number of each token. `;` ends a statement; so does a statement keyword that
@@ -166,7 +168,7 @@ fn statements(sig: &[T]) -> Vec<usize> {
             let continues = if t.kw("SELECT") || t.kw("EXEC") || t.kw("EXECUTE") {
                 in_insert || prev.kw_in(&["UNION", "ALL", "EXCEPT", "INTERSECT", "AS"]) || prev.op(")") || prev.op("(")
             } else {
-                prev.kw_in(&["ON", "FOR", "OF", "AFTER", "GRANT", "DENY", "REVOKE"]) || prev.op(",")
+                prev.kw_in(&["ON", "FOR", "OF", "AFTER", "GRANT", "DENY", "REVOKE", "DO", "KEY", "BEFORE"]) || prev.op(",")
             };
             if !continues {
                 id += 1;
@@ -185,13 +187,22 @@ fn statements(sig: &[T]) -> Vec<usize> {
 }
 
 /// The table at `sig[j]`, and where it ends.
-fn parse_ref(sig: &[T], j: usize) -> Option<(Option<TableRef>, usize)> {
+fn parse_ref(engine: Engine, sig: &[T], mut j: usize) -> Option<(Option<TableRef>, usize)> {
+    let pg = engine == Engine::Postgres;
+    if pg && sig.get(j).is_some_and(|t| t.kw_in(&["ONLY", "LATERAL"])) {
+        j += 1;
+    }
     let first = sig.get(j)?;
+    // Most PostgreSQL keywords may name a table.
+    let name = |t: &T| {
+        matches!(t.kind, Tok::Identifier | Tok::Function)
+            || (pg && t.kind == Tok::Keyword && !crate::pg::needs_quoting(&t.text.to_ascii_lowercase()))
+    };
     let mut k = j + 1;
     let mut parts = Vec::new();
     if first.op("(") {
         k = skip_parens(sig, j);
-    } else if matches!(first.kind, Tok::Identifier | Tok::Function) {
+    } else if name(first) {
         parts.push(unquote(first.text));
         while is_dot(sig.get(k)) {
             k += 1;
@@ -248,15 +259,15 @@ fn skip_parens(sig: &[T], j: usize) -> usize {
 
 /// Every table named after FROM / JOIN / UPDATE / INTO / MERGE / APPLY / USING, with the index
 /// of its first token.
-fn table_refs(sig: &[T]) -> Vec<(usize, TableRef)> {
+fn table_refs(engine: Engine, sig: &[T]) -> Vec<(usize, TableRef)> {
     let mut out = Vec::new();
     for (i, t) in sig.iter().enumerate() {
         let from = t.kw("FROM");
-        if !(from || t.kw_in(&["JOIN", "UPDATE", "INTO", "MERGE"]) || t.ident("APPLY") || t.ident("USING")) {
+        if !(from || t.kw_in(&["JOIN", "UPDATE", "INTO", "MERGE"]) || t.ident("APPLY") || t.ident("USING") || t.kw("USING")) {
             continue;
         }
         let mut j = i + 1;
-        while let Some((r, next)) = parse_ref(sig, j) {
+        while let Some((r, next)) = parse_ref(engine, sig, j) {
             if let Some(r) = r {
                 out.push((j, r));
             }
@@ -279,7 +290,7 @@ fn clause(before: &[T]) -> Clause {
     if prev.kw_in(&["UPDATE", "INTO", "TABLE", "MERGE", "DELETE"]) {
         return Clause::Objects { tvf: false };
     }
-    if prev.kw_in(&["EXEC", "EXECUTE", "PROC", "PROCEDURE"]) {
+    if prev.kw_in(&["EXEC", "EXECUTE", "PROC", "PROCEDURE", "CALL"]) {
         return Clause::Procedures;
     }
     if prev.kw("USE") {
@@ -352,11 +363,20 @@ fn proc_call(before: &[T]) -> Option<ProcCall> {
 /// The completion context at byte offset `caret`, or `None` where nothing should be offered
 /// (inside a string, a comment, a number, or a variable other than an EXEC's parameter name).
 pub fn context(text: &str, caret: usize) -> Option<Context> {
+    context_for(Engine::SqlServer, text, caret)
+}
+
+/// [`context`] for a script in `engine`'s SQL.
+pub fn context_for(engine: Engine, text: &str, caret: usize) -> Option<Context> {
     let mut caret = caret.min(text.len());
     while !text.is_char_boundary(caret) {
         caret -= 1;
     }
-    let toks = sql::tokenize(text);
+    let toks = engine.tokenize(text);
+    let closed = |s: &str| match engine {
+        Engine::SqlServer => closed_string(s),
+        Engine::Postgres => crate::pg::lex::is_closed(s),
+    };
     // The caret is in (or at the end of) a variable: only an EXEC's parameter name is completed.
     let mut in_var = false;
     for (k, r) in &toks {
@@ -364,7 +384,7 @@ pub fn context(text: &str, caret: usize) -> Option<Context> {
         let inside = r.start < caret && caret < r.end;
         let at_end = r.start < caret && caret == r.end;
         match k {
-            Tok::String if inside || (at_end && !closed_string(s)) => return None,
+            Tok::String if inside || (at_end && !closed(s)) => return None,
             Tok::Comment if inside || (at_end && (s.starts_with("--") || s.len() < 4 || !s.ends_with("*/"))) => return None,
             Tok::Number if inside || at_end => return None,
             Tok::Variable if inside || at_end => in_var = true,
@@ -388,7 +408,7 @@ pub fn context(text: &str, caret: usize) -> Option<Context> {
                     let end = if s.len() > 1 && s.ends_with(close) { r.end - 1 } else { r.end };
                     let inner_start = r.start + 1;
                     let inner = if caret > r.start { &text[inner_start..caret.min(end).max(inner_start)] } else { "" };
-                    (r, inner.replace("]]", "]"), true)
+                    (r, if q == '[' { inner.replace("]]", "]") } else { inner.replace("\"\"", "\"") }, true)
                 }
                 _ => (r.clone(), text[r.start..caret.max(r.start)].to_string(), false),
             }
@@ -427,8 +447,9 @@ pub fn context(text: &str, caret: usize) -> Option<Context> {
         .filter(|(k, _)| !matches!(k, Tok::Whitespace | Tok::Comment))
         .map(|(k, r)| T { kind: *k, text: &text[r.clone()], start: r.start, end: r.end })
         .collect();
-    let lo = sig_all.iter().rposition(|t| t.end <= qstart && is_go(text, t)).map_or(0, |i| i + 1);
-    let hi = sig_all.iter().position(|t| t.start >= word.end && is_go(text, t)).unwrap_or(sig_all.len());
+    let go = |t: &T| engine == Engine::SqlServer && is_go(text, t);
+    let lo = sig_all.iter().rposition(|t| t.end <= qstart && go(t)).map_or(0, |i| i + 1);
+    let hi = sig_all.iter().position(|t| t.start >= word.end && go(t)).unwrap_or(sig_all.len());
     let sig = &sig_all[lo..hi.max(lo)];
 
     let ids = statements(sig);
@@ -448,7 +469,7 @@ pub fn context(text: &str, caret: usize) -> Option<Context> {
 
     let mut tables = Vec::new();
     let mut other: Vec<(usize, TableRef)> = Vec::new();
-    for (i, r) in table_refs(sig) {
+    for (i, r) in table_refs(engine, sig) {
         // The word being typed is not a table of the statement yet.
         if sig[i].start == qstart && qstart != word.end {
             continue;
@@ -463,6 +484,7 @@ pub fn context(text: &str, caret: usize) -> Option<Context> {
     other.sort_by_key(|(d, _)| *d);
 
     Some(Context {
+        engine,
         word,
         prefix,
         bracketed,

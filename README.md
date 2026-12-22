@@ -1,10 +1,11 @@
 # SQLKraft
 
-A SQL Server management studio in the spirit of SSMS, written in Rust. It is a native
+A SQL Server and PostgreSQL management studio in the spirit of SSMS, written in Rust. It is a native
 desktop app, a single binary with no .NET or ODBC, and it runs on Linux, Windows and macOS.
 
 - **UI:** [egui/eframe](https://github.com/emilk/egui)
-- **Driver:** [tiberius](https://github.com/prisma/tiberius), a pure-Rust TDS implementation
+- **Drivers:** [tiberius](https://github.com/prisma/tiberius) for SQL Server and
+  [tokio-postgres](https://github.com/rust-postgres/rust-postgres) for PostgreSQL, both pure Rust
 
 ## Features
 
@@ -80,8 +81,27 @@ desktop app, a single binary with no .NET or ODBC, and it runs on Linux, Windows
 - You can open and save `.sql` files. You're prompted about unsaved changes when closing a tab or quitting.
 - Dark and light themes, and an adjustable editor font size (Ctrl+= / Ctrl+-).
 
+**PostgreSQL**
+- Pick *PostgreSQL* as the server type in the connect dialog. The server name is `host`,
+  `host:port` or `host,port` (port 5432 by default); log in with a user and password. Leave the
+  database empty for `postgres`. PostgreSQL 12 or later.
+- *Encrypt: Mandatory* insists on TLS, *Optional* uses it when the server offers it. If the
+  server says it doesn't support TLS, choose *Optional* or *Off*.
+- Object Explorer shows databases, tables (also partitioned and foreign ones), views,
+  materialized views, functions, procedures, columns, indexes and roles, with *Select Top 1000
+  Rows*, the *Script as* actions and Properties. Tables are scripted with their constraints and
+  indexes, but not their triggers, comments or privileges.
+- Highlighting, IntelliSense, `(n rows affected)`, notices and the `DELETE` / `UPDATE` without
+  `WHERE` check follow PostgreSQL's own syntax.
+- A script runs one statement at a time and stops at the first error; the error names the line in
+  the editor. There is no `GO`. As in psql, each statement commits by itself unless you `BEGIN`.
+- A PostgreSQL connection belongs to one database, so choosing another in the drop-down opens a new
+  connection: temporary tables, settings and an open transaction don't come along.
+- Not available for PostgreSQL yet: backup and restore, the table designer, value suggestions,
+  `COPY` from or to the client, and Kerberos or client-certificate logins.
+
 **Column value suggestions (experimental, off by default)**
-- Turn on with *View → Suggest column values (experimental)*. Then, right of `=`, `<>`, `!=`,
+- SQL Server only. Turn on with *View → Suggest column values (experimental)*. Then, right of `=`, `<>`, `!=`,
   `LIKE` or `IN (` (and after a comma in the list), with a column of a table in scope on the
   left, the completion list offers that column's most common values containing what you typed:
   `WHERE c.City = 'ma` offers `Madison`, `Marshfield`, …, `Wautoma`. Prefix matches come first,
@@ -283,6 +303,9 @@ Safety:
   or server state are refused, and everything runs in a transaction that is rolled back. To
   let Claude change data on one server, right-click it in Object Explorer and choose **Allow
   Claude to modify data**. That setting lasts until you close SQLKraft.
+- On PostgreSQL only `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW` and `EXPLAIN` are accepted, in a
+  `READ ONLY` transaction that is rolled back, and functions that act outside a transaction
+  (`pg_terminate_backend`, `dblink`, ...) are refused.
 - Even with writes allowed, a `DELETE` / `UPDATE` without `WHERE` or a `TRUNCATE TABLE` is
   refused. Claude is told to add a `WHERE` clause or hand you the script with
   `open_query_tab`.
@@ -323,6 +346,14 @@ SQLKRAFT_TEST_SERVER=localhost,1433 SQLKRAFT_TEST_USER=sqlkraft_test SQLKRAFT_TE
   ALTER SERVER ROLE dbcreator ADD MEMBER sqlkraft_test;
   ```
 - The tests connect over TCP, so enable the TCP/IP protocol on the server.
+
+The PostgreSQL tests (`tests/live_postgres.rs`) work the same way with their own variables, and
+need a role with `CREATEDB`. Set `SQLKRAFT_TEST_PG_ENCRYPT=off` for a server without TLS:
+
+```sh
+SQLKRAFT_TEST_PG_SERVER=localhost:5432 SQLKRAFT_TEST_PG_USER=sqlkraft_test \
+    SQLKRAFT_TEST_PG_PASSWORD=... cargo test --test live_postgres --test ui
+```
 
 ## Notes and limitations
 

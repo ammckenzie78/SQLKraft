@@ -4,7 +4,9 @@ use tokio::sync::oneshot;
 
 use super::SqlKraftApp;
 use crate::db::{Cell, ConnectionInfo, FetchResult};
+use crate::engine::Engine;
 use crate::explorer::{self, NodeKind};
+use crate::pg;
 use crate::scripting::{self, ScriptMode, Syntax};
 
 pub(super) enum ScriptJob {
@@ -31,6 +33,7 @@ impl SqlKraftApp {
         let mut done: Vec<(ConnectionInfo, String, bool)> = Vec::new();
         let mut errors = Vec::new();
         self.scripts.retain_mut(|p| {
+            let engine = p.info.engine;
             let finished = match &mut p.job {
                 ScriptJob::Definition { kind, rx, mode, syntax } => match rx.try_recv() {
                     Ok(Ok((_, rows))) => {
@@ -40,10 +43,19 @@ impl SqlKraftApp {
                         match def {
                             Some(def) => done.push((
                                 p.info.clone(),
-                                scripting::module_script(kind, &def, &ty, *mode, *syntax),
+                                match engine {
+                                    Engine::SqlServer => scripting::module_script(kind, &def, &ty, *mode, *syntax),
+                                    Engine::Postgres => pg::explorer::script(kind, &def, *mode),
+                                },
                                 false,
                             )),
-                            None => errors.push("No definition available (encrypted, or no permission).".to_string()),
+                            None => errors.push(
+                                match engine {
+                                    Engine::SqlServer => "No definition available (encrypted, or no permission).",
+                                    Engine::Postgres => "Foreign tables and aggregates can't be scripted.",
+                                }
+                                .to_string(),
+                            ),
                         }
                         true
                     }
@@ -97,7 +109,11 @@ impl SqlKraftApp {
                         let cols: Vec<String> = r
                             .map(|(_, rows)| rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
                             .unwrap_or_default();
-                        if let Some(sql) = explorer::select_top_script(kind, &cols) {
+                        let sql = match engine {
+                            Engine::SqlServer => explorer::select_top_script(kind, &cols),
+                            Engine::Postgres => pg::explorer::select_top_script(kind, &cols),
+                        };
+                        if let Some(sql) = sql {
                             done.push((p.info.clone(), sql, *run));
                         }
                         true
