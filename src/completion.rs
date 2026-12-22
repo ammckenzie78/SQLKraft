@@ -7,11 +7,12 @@ mod context;
 mod suggest;
 pub mod values;
 
-pub use catalog::{Catalog, Column, DbObject, Literal, ObjKind, Param, has_ddl};
-pub use context::{Clause, Context, ProcCall, TableRef, context, unquote};
+pub use catalog::{Catalog, Column, DbObject, Literal, ObjKind, Param, has_ddl, script_has_ddl};
+pub use context::{Clause, Context, ProcCall, TableRef, context, context_for, unquote};
 pub use suggest::{MAX_ITEMS, Metadata, Suggestions, suggest};
 
-use crate::sql::{KEYWORDS, quote_ident};
+use crate::engine::Engine;
+use crate::sql::KEYWORDS;
 
 /// What an offered item is; shown in the popup next to its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -162,8 +163,12 @@ pub fn needs_quoting(name: &str) -> bool {
     KEYWORDS.binary_search(&name.to_ascii_uppercase().as_str()).is_ok()
 }
 
-fn quote_unless_plain(name: &str) -> String {
-    if needs_quoting(name) { quote_ident(name) } else { name.to_string() }
+fn quote_unless_plain(engine: Engine, name: &str) -> String {
+    let quote = match engine {
+        Engine::SqlServer => needs_quoting(name),
+        Engine::Postgres => crate::pg::needs_quoting(name),
+    };
+    if quote { engine.quote_ident(name) } else { name.to_string() }
 }
 
 #[cfg(test)]

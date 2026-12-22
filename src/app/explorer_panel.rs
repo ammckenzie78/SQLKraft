@@ -5,6 +5,7 @@ use eframe::egui::{self, Align, Color32, Layout};
 use super::dialogs::DialogPurpose;
 use super::{Action, ConnState, SqlKraftApp};
 use crate::db::Session;
+use crate::engine::Engine;
 use crate::explorer::{self, Children, DbFilter, Node, NodeKind};
 use crate::icons;
 use crate::properties;
@@ -31,7 +32,7 @@ impl SqlKraftApp {
             for (si, server) in self.servers.iter_mut().enumerate() {
                 let label = match (&server.state, &server.facts) {
                     (ConnState::Connected, Some(f)) => {
-                        format!("{} (SQL Server {} - {})", server.info.server, f.product_version, f.login)
+                        format!("{} ({} {} - {})", server.info.server, server.info.engine.label(), f.product_version, f.login)
                     }
                     (ConnState::Connecting, _) => format!("{} (connecting…)", server.info.server),
                     (ConnState::Failed(_), _) => format!("{} (failed)", server.info.server),
@@ -56,7 +57,7 @@ impl SqlKraftApp {
                     selected,
                     server_name: &server.info.server,
                     claude_writes: server.claude_writes,
-                    db_filter: settings.db_filter(&server.info.server),
+                    db_filter: settings.db_filter(&server.info.server_key()),
                 };
                 show_node(ui, &mut server.root, &ctx, &mut actions);
             }
@@ -85,6 +86,12 @@ struct NodeCtx<'a> {
     claude_writes: bool,
     /// The Databases folder's filter, when one is set.
     db_filter: Option<&'a DbFilter>,
+}
+
+impl NodeCtx<'_> {
+    fn engine(&self) -> Engine {
+        self.session.info.engine
+    }
 }
 
 /// The name the Properties pane shows: the object's own name, without the extras in its label.
@@ -127,12 +134,15 @@ fn show_node(ui: &mut egui::Ui, node: &mut Node, ctx: &NodeCtx, actions: &mut Ve
                 actions.push(select(false));
             }
             r.context_menu(|ui| {
-                if ui.button("Copy").clicked() {
+                if matches!(node.kind, NodeKind::PgRoutine { .. }) {
+                    node_menu(ui, &node.kind, ctx, actions, &std::cell::Cell::new(false));
+                    ui.separator();
+                } else if ui.button("Copy").clicked() {
                     let name = node.label.split(" (").next().unwrap_or(&node.label).to_string();
                     actions.push(Action::CopyText(name));
                     ui.close();
                 }
-                if properties::query(&node.kind).is_some() && ui.button("Properties").clicked() {
+                if properties::query_for(ctx.engine(), &node.kind).is_some() && ui.button("Properties").clicked() {
                     actions.push(select(true));
                     ui.close();
                 }
@@ -163,7 +173,7 @@ fn show_node(ui: &mut egui::Ui, node: &mut Node, ctx: &NodeCtx, actions: &mut Ve
         };
         if r.double_clicked() {
             match &kind {
-                NodeKind::Table { .. } | NodeKind::View { .. } => {
+                NodeKind::Table { .. } | NodeKind::View { .. } | NodeKind::MatView { .. } => {
                     actions.push(Action::SelectTop { server: ctx.server, kind: kind.clone(), run: true })
                 }
                 _ => {}
@@ -208,7 +218,7 @@ fn show_node(ui: &mut egui::Ui, node: &mut Node, ctx: &NodeCtx, actions: &mut Ve
     }
     header_label.context_menu(|ui| {
         node_menu(ui, &kind, ctx, actions, &refresh);
-        if properties::query(&kind).is_some() {
+        if properties::query_for(ctx.engine(), &kind).is_some() {
             ui.separator();
             if ui.button("Properties").clicked() {
                 actions.push(show_action);
@@ -229,6 +239,8 @@ fn show_node(ui: &mut egui::Ui, node: &mut Node, ctx: &NodeCtx, actions: &mut Ve
 
 fn node_menu(ui: &mut egui::Ui, kind: &NodeKind, ctx: &NodeCtx, actions: &mut Vec<Action>, refresh: &std::cell::Cell<bool>) {
     let (server, claude_writes) = (ctx.server, ctx.claude_writes);
+    // Backup, restore, shrink and the table designer are SQL Server only.
+    let sql_server = ctx.engine() == Engine::SqlServer;
     let mut item = |ui: &mut egui::Ui, label: &str, action: Action| {
         if ui.button(label).clicked() {
             actions.push(action);
@@ -245,8 +257,10 @@ fn node_menu(ui: &mut egui::Ui, kind: &NodeKind, ctx: &NodeCtx, actions: &mut Ve
             item(ui, label, Action::ToggleClaudeWrites(server));
         }
         NodeKind::DatabasesFolder => {
-            item(ui, "Restore Database…", Action::Restore { server, db: None });
-            ui.separator();
+            if sql_server {
+                item(ui, "Restore Database…", Action::Restore { server, db: None });
+                ui.separator();
+            }
             item(ui, "Filter…", Action::EditDbFilter(server));
             if ctx.db_filter.is_some() {
                 item(ui, "Remove Filter", Action::ClearDbFilter(server));
@@ -255,40 +269,52 @@ fn node_menu(ui: &mut egui::Ui, kind: &NodeKind, ctx: &NodeCtx, actions: &mut Ve
         NodeKind::Database { db } => {
             item(ui, "New Query", Action::NewQuery { server, db: Some(db.clone()) });
             item(ui, "Copy name", Action::CopyText(db.clone()));
-            ui.menu_button("Tasks", |ui| {
-                item(ui, "Back Up…", Action::BackUp { server, db: db.clone() });
-                item(ui, "Restore Database…", Action::Restore { server, db: Some(db.clone()) });
-                ui.separator();
-                ui.menu_button("Shrink", |ui| {
-                    item(ui, "Database…", Action::Shrink { server, db: db.clone(), database: true });
-                    item(ui, "Files…", Action::Shrink { server, db: db.clone(), database: false });
+            if sql_server {
+                ui.menu_button("Tasks", |ui| {
+                    item(ui, "Back Up…", Action::BackUp { server, db: db.clone() });
+                    item(ui, "Restore Database…", Action::Restore { server, db: Some(db.clone()) });
+                    ui.separator();
+                    ui.menu_button("Shrink", |ui| {
+                        item(ui, "Database…", Action::Shrink { server, db: db.clone(), database: true });
+                        item(ui, "Files…", Action::Shrink { server, db: db.clone(), database: false });
+                    });
                 });
-            });
+            }
         }
-        NodeKind::TablesFolder { db } => {
+        NodeKind::TablesFolder { db } if sql_server => {
             item(ui, "New Table…", Action::NewTable { server, db: db.clone() });
         }
-        NodeKind::Table { .. } | NodeKind::View { .. } | NodeKind::Procedure { .. } | NodeKind::Function { .. } => {
+        NodeKind::Table { .. }
+        | NodeKind::View { .. }
+        | NodeKind::MatView { .. }
+        | NodeKind::Procedure { .. }
+        | NodeKind::Function { .. }
+        | NodeKind::PgRoutine { .. } => {
             let is_table = matches!(kind, NodeKind::Table { .. });
-            if is_table {
+            if is_table && sql_server {
                 item(ui, "Design", Action::Design { server, kind: kind.clone() });
             }
-            if matches!(kind, NodeKind::Table { .. } | NodeKind::View { .. }) {
+            if matches!(kind, NodeKind::Table { .. } | NodeKind::View { .. } | NodeKind::MatView { .. }) {
                 item(ui, "Select Top 1000 Rows", Action::SelectTop { server, kind: kind.clone(), run: true });
                 item(ui, "Script as SELECT", Action::SelectTop { server, kind: kind.clone(), run: false });
             }
             if matches!(kind, NodeKind::Procedure { .. }) {
                 item(ui, "Execute Stored Procedure…", Action::ExecuteProc { server, kind: kind.clone() });
             }
+            if let NodeKind::PgRoutine { procedure, .. } = kind {
+                let label = if *procedure { "Script as CALL" } else { "Script as SELECT" };
+                item(ui, label, Action::ExecuteProc { server, kind: kind.clone() });
+            }
             let mut modes = vec![ScriptMode::Create];
-            if !is_table {
+            // PostgreSQL has CREATE OR REPLACE, which CREATE already uses.
+            if !is_table && sql_server {
                 modes.push(ScriptMode::Alter);
             }
             modes.extend([ScriptMode::Drop, ScriptMode::DropAndCreate]);
             for mode in modes {
                 item(ui, mode.label(), Action::Script { server, kind: kind.clone(), mode });
             }
-            if let Some(n) = kind.object_name() {
+            if let Some(n) = kind.object_name_for(ctx.engine()) {
                 item(ui, "Copy name", Action::CopyText(n));
             }
         }
@@ -297,7 +323,7 @@ fn node_menu(ui: &mut egui::Ui, kind: &NodeKind, ctx: &NodeCtx, actions: &mut Ve
         }
         _ => {}
     }
-    if ui.button("Refresh").clicked() {
+    if !kind.is_leaf() && ui.button("Refresh").clicked() {
         refresh.set(true);
         ui.close();
     }

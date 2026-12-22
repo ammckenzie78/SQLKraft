@@ -26,7 +26,9 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use tokio::sync::oneshot;
 
 use crate::db::{ConnectionInfo, Event, Repaint, ServerFacts, Session};
+use crate::engine::Engine;
 use crate::explorer::{self, Node, NodeKind};
+use crate::pg;
 use crate::scripting::{self, ScriptMode, ScriptTarget, Syntax};
 use crate::settings::Settings;
 
@@ -124,7 +126,7 @@ pub struct SqlKraftApp {
     toast: Option<(String, Instant)>,
     show_about: bool,
     /// The server whose Databases filter window is open.
-    db_filter_window: Option<String>,
+    db_filter_window: Option<ConnectionInfo>,
     claude: claude::Claude,
     file_dialogs: Box<dyn FileDialogs>,
     shrink: Option<shrink_dialog::ShrinkDialog>,
@@ -314,7 +316,7 @@ impl SqlKraftApp {
             }
             if tab.conn == ConnState::Connected && tab.databases.is_empty() && tab.databases_rx.is_none() {
                 if let Some(s) = &tab.session {
-                    tab.databases_rx = Some(s.fetch("SELECT name FROM sys.databases WHERE state = 0 ORDER BY name"));
+                    tab.databases_rx = Some(s.fetch(s.info.engine.databases_query()));
                     // Mark as requested so we don't loop if the server returns nothing.
                     tab.databases.push(tab.current_db.clone());
                 }
@@ -346,9 +348,13 @@ impl SqlKraftApp {
             }
             Action::SelectTop { server, kind, run } => {
                 let Some(s) = self.servers.get(server) else { return };
-                let Some(q) = explorer::column_names_query(&kind) else { return };
+                let q = match s.info.engine {
+                    Engine::SqlServer => explorer::column_names_query(&kind),
+                    Engine::Postgres => pg::explorer::column_names_query(&kind),
+                };
+                let Some(q) = q else { return };
                 let info = s.info.with_database(kind.database().unwrap_or_default());
-                let rx = s.session.fetch(q);
+                let rx = s.session.fetch_in(kind.database(), q);
                 self.scripts.push(PendingScript { info, job: ScriptJob::SelectTop { kind, rx, run } });
             }
             Action::Script { server, kind, mode } => {
@@ -358,6 +364,17 @@ impl SqlKraftApp {
                     Some(f) => Syntax::for_target(self.settings.script_target, &f.product_version, f.engine_edition),
                     None => Syntax::for_target(self.settings.script_target, "", 0),
                 };
+                if s.info.engine == Engine::Postgres {
+                    if mode == ScriptMode::Drop {
+                        if let Some(text) = pg::explorer::drop_script(&kind) {
+                            self.new_query(Some(info), text);
+                        }
+                    } else if let Some(q) = pg::explorer::script_query(&kind) {
+                        let rx = s.session.fetch_in(kind.database(), q);
+                        self.scripts.push(PendingScript { info, job: ScriptJob::Definition { rx, kind, mode, syntax } });
+                    }
+                    return;
+                }
                 if mode == ScriptMode::Drop {
                     if let Some(text) = scripting::drop_script(&kind, syntax) {
                         self.new_query(Some(info), text);
@@ -381,7 +398,11 @@ impl SqlKraftApp {
             }
             Action::ExecuteProc { server, kind } => {
                 let Some(s) = self.servers.get(server) else { return };
-                if let Some(text) = explorer::execute_proc_script(&kind) {
+                let text = match s.info.engine {
+                    Engine::SqlServer => explorer::execute_proc_script(&kind),
+                    Engine::Postgres => pg::explorer::execute_script(&kind),
+                };
+                if let Some(text) = text {
                     let info = s.info.with_database(kind.database().unwrap_or_default());
                     self.new_query(Some(info), text);
                 }
@@ -411,12 +432,12 @@ impl SqlKraftApp {
             }
             Action::EditDbFilter(i) => {
                 if let Some(s) = self.servers.get(i) {
-                    self.db_filter_window = Some(s.info.server.clone());
+                    self.db_filter_window = Some(s.info.clone());
                 }
             }
             Action::ClearDbFilter(i) => {
                 if let Some(s) = self.servers.get(i) {
-                    self.settings.db_filters.remove(&s.info.server.to_lowercase());
+                    self.settings.db_filters.remove(&s.info.server_key());
                     self.settings.save();
                 }
             }

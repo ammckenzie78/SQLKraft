@@ -5,12 +5,15 @@ use serde_json::{Value, json};
 
 use super::{Backend, guard};
 use crate::db::Cell;
+use crate::engine::Engine;
 use crate::explorer::{self, NodeKind};
+use crate::pg;
 use crate::scripting::{self, ScriptMode, Syntax};
 use crate::sql::{quote_ident, quote_literal, split_batches};
 
 pub const INSTRUCTIONS: &str = "\
-SQLKraft gives you access to the SQL Server connections the user has open in SQLKraft. \
+SQLKraft gives you access to the SQL Server and PostgreSQL connections the user has open in \
+SQLKraft; `engine` in list_connections says which, so write SQL in that dialect. \
 Start with list_connections, then list_databases / list_objects / describe_object to learn the \
 schema before writing queries. run_query is read-only unless the user allowed writes for that \
 connection; results are capped at max_rows. Prefer open_query_tab to hand the user a script \
@@ -40,27 +43,27 @@ pub fn definitions() -> Value {
     let db = json!({ "type": "string", "description": "Database name." });
     let object = json!({
         "type": "string",
-        "description": "Object name: `schema.name` or `name` (default schema). Bracket names with spaces or dots, e.g. `[sales].[Order Lines]`."
+        "description": "Object name: `schema.name` or `name` (default schema). Quote names with spaces or dots: `[sales].[Order Lines]` on SQL Server, `sales.\"Order Lines\"` on PostgreSQL."
     });
     json!([
         {
             "name": "list_connections",
             "title": "List connections",
-            "description": "SQL Server connections available to you, with server version and whether writes are allowed.",
+            "description": "SQL Server and PostgreSQL connections available to you, with the engine, server version and whether writes are allowed.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true }
         },
         {
             "name": "list_databases",
             "title": "List databases",
-            "description": "Databases on a connection, with state, recovery model, compatibility level and size.",
+            "description": "Databases on a connection, with size and, on SQL Server, state, recovery model and compatibility level.",
             "inputSchema": { "type": "object", "properties": { "connection": conn }, "required": ["connection"], "additionalProperties": false },
             "annotations": { "readOnlyHint": true }
         },
         {
             "name": "list_objects",
             "title": "List objects",
-            "description": "Tables, views, stored procedures and functions in a database.",
+            "description": "Tables, views (PostgreSQL: also materialized views), stored procedures and functions in a database.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -87,7 +90,7 @@ pub fn definitions() -> Value {
         {
             "name": "get_definition",
             "title": "Get definition",
-            "description": "The T-SQL script for an object, like Script as CREATE / ALTER in SQLKraft, in the best syntax for the server's version.",
+            "description": "The SQL script for an object, like Script as CREATE / ALTER in SQLKraft, in the best syntax for the server's version.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -101,12 +104,12 @@ pub fn definitions() -> Value {
         {
             "name": "run_query",
             "title": "Run query",
-            "description": "Runs T-SQL and returns the result sets and messages. Read-only unless the user allowed writes for the connection: statements that change data, schema or server state are refused, and everything runs in a transaction that is rolled back. `GO` separates batches.",
+            "description": "Runs SQL (T-SQL, or PostgreSQL's dialect on a PostgreSQL connection) and returns the result sets and messages. Read-only unless the user allowed writes for the connection: statements that change data, schema or server state are refused, and everything runs in a transaction that is rolled back. On SQL Server `GO` separates batches; on PostgreSQL statements run one at a time and stop at the first error.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "connection": conn,
-                    "database": { "type": "string", "description": "Database to run in. Defaults to the login's default database." },
+                    "database": { "type": "string", "description": "Database to run in. Defaults to the connection's database." },
                     "sql": { "type": "string" },
                     "max_rows": { "type": "integer", "minimum": 1, "maximum": MAX_ROWS, "default": DEFAULT_ROWS, "description": "Rows kept per result set; the query is stopped after that." }
                 },
@@ -143,11 +146,11 @@ pub fn definitions() -> Value {
     ])
 }
 
-fn arg<'a>(args: &'a Value, name: &str) -> anyhow::Result<&'a str> {
+pub(crate) fn arg<'a>(args: &'a Value, name: &str) -> anyhow::Result<&'a str> {
     args.get(name).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow!("Missing argument `{name}`"))
 }
 
-fn opt<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
+pub(crate) fn opt<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
     args.get(name).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
 }
 
@@ -157,7 +160,13 @@ pub fn call(backend: &mut dyn Backend, name: &str, args: &Value) -> Result<Strin
         "list_connections" | "get_active_query" => String::new(),
         _ => [opt(args, "connection"), opt(args, "database"), opt(args, "object")].into_iter().flatten().collect::<Vec<_>>().join(" / "),
     };
+    let needs_dialect = matches!(name, "list_databases" | "list_objects" | "describe_object" | "get_definition");
+    let postgres = needs_dialect && opt(args, "connection").is_some_and(|c| backend.engine(c) == Engine::Postgres);
     let out = match name {
+        "list_databases" if postgres => arg(args, "connection").and_then(|c| pg::tools::list_databases(backend, c)),
+        "list_objects" if postgres => pg::tools::list_objects(backend, args),
+        "describe_object" if postgres => pg::tools::describe_object(backend, args),
+        "get_definition" if postgres => pg::tools::get_definition(backend, args),
         "list_connections" => Ok(to_json(&backend.connections())),
         "list_databases" => list_databases(backend, args),
         "list_objects" => list_objects(backend, args),
@@ -207,16 +216,16 @@ fn one_line(s: &str) -> String {
     if flat.chars().count() > 120 { format!("{}…", flat.chars().take(120).collect::<String>()) } else { flat }
 }
 
-fn to_json(v: &impl serde::Serialize) -> String {
+pub(crate) fn to_json(v: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
-fn s(r: &[Cell], i: usize) -> Option<String> {
+pub(crate) fn s(r: &[Cell], i: usize) -> Option<String> {
     r.get(i).cloned().flatten()
 }
 
 /// Rows as objects keyed by column name, which reads better than bare arrays.
-fn objects(cols: &[&str], rows: &[Vec<Cell>]) -> Value {
+pub(crate) fn objects(cols: &[&str], rows: &[Vec<Cell>]) -> Value {
     Value::Array(
         rows.iter()
             .map(|r| {
@@ -484,24 +493,10 @@ fn run_query(b: &mut dyn Backend, args: &Value) -> anyhow::Result<String> {
     let conn = arg(args, "connection")?;
     let sql = arg(args, "sql")?;
     let max_rows = args.get("max_rows").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(DEFAULT_ROWS).clamp(1, MAX_ROWS);
-    let read_only = !b.writes_allowed(conn);
-    let batches = if read_only {
-        if let Some(why) = guard::check_read_only(sql) {
-            bail!(why);
-        }
-        guard::read_only_batches(sql)
-    } else {
-        if let Some(why) = guard::check_unfiltered_writes(sql) {
-            bail!(why);
-        }
-        split_batches(sql, 0)
+    let mut out = match b.engine(conn) {
+        Engine::SqlServer => run_tsql(b, conn, opt(args, "database"), sql, max_rows)?,
+        Engine::Postgres => pg::tools::run_query(b, conn, opt(args, "database"), sql, max_rows)?,
     };
-    let result = b.execute(conn, opt(args, "database"), batches, max_rows);
-    if read_only {
-        // Stopping at max_rows cancels the run before its own ROLLBACK batch; make sure.
-        b.fetch(conn, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")?;
-    }
-    let mut out = result?;
     for set in &mut out.result_sets {
         for row in &mut set.rows {
             for cell in row.iter_mut().flatten() {
@@ -512,6 +507,27 @@ fn run_query(b: &mut dyn Backend, args: &Value) -> anyhow::Result<String> {
         }
     }
     Ok(to_json(&out))
+}
+
+fn run_tsql(b: &mut dyn Backend, conn: &str, db: Option<&str>, sql: &str, max_rows: usize) -> anyhow::Result<super::ExecOutput> {
+    let read_only = !b.writes_allowed(conn);
+    let batches = if read_only {
+        if let Some(why) = guard::check_read_only(sql) {
+            bail!(why);
+        }
+        guard::read_only_batches(sql)
+    } else {
+        if let Some(why) = guard::check_unfiltered_writes(Engine::SqlServer, sql) {
+            bail!(why);
+        }
+        split_batches(sql, 0)
+    };
+    let result = b.execute(conn, db, batches, max_rows);
+    if read_only {
+        // Stopping at max_rows cancels the run before its own ROLLBACK batch; make sure.
+        b.fetch(conn, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")?;
+    }
+    result
 }
 
 #[cfg(test)]

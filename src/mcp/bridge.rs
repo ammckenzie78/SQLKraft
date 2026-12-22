@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::headless::{Connection, Headless};
 use super::{ActiveQuery, Backend, ConnectionSummary, ExecOutput, OpenedTab};
 use crate::db::{Cell, ConnectionInfo, Repaint};
+use crate::engine::Engine;
 use crate::sql::Batch;
 
 #[derive(Serialize, Deserialize)]
@@ -202,9 +203,18 @@ impl Backend for GuiBackend {
         self.inner.connections()
     }
 
-    fn fetch(&mut self, connection: &str, sql: &str) -> anyhow::Result<Vec<Vec<Cell>>> {
+    fn engine(&mut self, connection: &str) -> Engine {
         self.sync();
-        self.inner.fetch(connection, sql)
+        self.inner.engine(connection)
+    }
+
+    fn fetch(&mut self, connection: &str, sql: &str) -> anyhow::Result<Vec<Vec<Cell>>> {
+        self.fetch_in(connection, None, sql)
+    }
+
+    fn fetch_in(&mut self, connection: &str, database: Option<&str>, sql: &str) -> anyhow::Result<Vec<Vec<Cell>>> {
+        self.sync();
+        self.inner.fetch_in(connection, database, sql)
     }
 
     fn execute(&mut self, connection: &str, database: Option<&str>, batches: Vec<Batch>, max_rows: usize) -> anyhow::Result<ExecOutput> {

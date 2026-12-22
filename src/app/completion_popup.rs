@@ -20,6 +20,7 @@ use super::{ConnState, SqlKraftApp, keys};
 use crate::completion::values::{self as vals, Resolved};
 use crate::completion::{self, Catalog, Clause, Item, Metadata};
 use crate::db::{Cell, ConnectionInfo, FetchResult, Repaint, Session};
+use crate::engine::Engine;
 
 mod list;
 mod values;
@@ -36,7 +37,7 @@ const WIDTH: f32 = 460.0;
 // ---------------------------------------------------------------------------------------------
 
 enum Entry {
-    Loading { rx: [Option<oneshot::Receiver<FetchResult>>; 4], rows: [Option<Vec<Vec<Cell>>>; 4] },
+    Loading { engine: Engine, rx: [Option<oneshot::Receiver<FetchResult>>; 4], rows: [Option<Vec<Vec<Cell>>>; 4] },
     Loaded(Catalog),
     /// Why loading failed; kept (and shown) until retried with Ctrl+Space or refreshed.
     Failed(String),
@@ -68,7 +69,7 @@ impl CompletionOpts {
 
 /// Same server and login: same metadata.
 fn conn_key(info: &ConnectionInfo) -> String {
-    format!("{}|{:?}|{}", info.server.to_lowercase(), info.auth, info.user.to_lowercase())
+    format!("{}|{:?}|{}", info.server_key(), info.auth, info.user.to_lowercase())
 }
 
 impl MetaCache {
@@ -79,7 +80,8 @@ impl MetaCache {
     /// Starts loading `db` through `session` unless it is cached (or failed) already.
     fn ensure(&mut self, key: &str, session: &Session, db: &str) {
         self.entries.entry((key.to_string(), db.to_lowercase())).or_insert_with(|| Entry::Loading {
-            rx: Catalog::queries(db).map(|q| Some(session.fetch(q))),
+            engine: session.info.engine,
+            rx: Catalog::queries_for(session.info.engine, db).map(|q| Some(session.fetch_in(Some(db), q))),
             rows: Default::default(),
         });
     }
@@ -119,7 +121,7 @@ impl MetaCache {
     pub(super) fn poll(&mut self) {
         self.values.poll();
         for entry in self.entries.values_mut() {
-            let Entry::Loading { rx, rows } = entry else { continue };
+            let Entry::Loading { engine, rx, rows } = entry else { continue };
             let mut failed = None;
             for (slot, out) in rx.iter_mut().zip(rows.iter_mut()) {
                 let Some(r) = slot else { continue };
@@ -141,7 +143,7 @@ impl MetaCache {
                 *entry = Entry::Failed(why);
             } else if let [Some(_), Some(_), Some(_), Some(_)] = rows {
                 let [Some(s), Some(o), Some(c), Some(p)] = std::mem::take(rows) else { continue };
-                *entry = Entry::Loaded(Catalog::from_rows(s, o, c, p));
+                *entry = Entry::Loaded(Catalog::from_rows(s, o, c, p).for_engine(*engine));
             }
         }
     }
@@ -310,7 +312,9 @@ pub(super) fn after_edit(
     }
     let mut missing: Vec<String> = Vec::new();
     // Experimental: where a column's value goes, that column (`None` until its catalog loads).
-    let value = match (opts.values.on, &key) {
+    // Only for SQL Server.
+    let engine = tab.engine();
+    let value = match (opts.values.on && engine == Engine::SqlServer, &key) {
         (true, Some(k)) => vals::spot(text, at).and_then(|s| {
             let lookup = |db: &str| cache.get(k, db);
             let meta = Metadata { current_db: &tab.current_db, databases: &tab.databases, catalog: &lookup };
@@ -325,7 +329,7 @@ pub(super) fn after_edit(
         }),
         _ => None,
     };
-    let cx = completion::context(text, at);
+    let cx = completion::context_for(engine, text, at);
     let (range, prefix) = match (&value, &cx) {
         (Some((s, _)), _) => (s.replace.clone(), s.typed.clone()),
         (None, Some(cx)) => (cx.word.clone(), cx.prefix.clone()),
@@ -515,7 +519,7 @@ mod tests {
         let (d, rd) = oneshot::channel();
         cache.entries.insert(
             (key.into(), db.to_lowercase()),
-            Entry::Loading { rx: [Some(ra), Some(rb), Some(rc), Some(rd)], rows: Default::default() },
+            Entry::Loading { engine: Engine::SqlServer, rx: [Some(ra), Some(rb), Some(rc), Some(rd)], rows: Default::default() },
         );
         [a, b, c, d]
     }

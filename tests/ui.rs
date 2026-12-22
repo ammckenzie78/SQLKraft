@@ -121,6 +121,13 @@ impl Ui {
         path
     }
 
+    /// Picks PostgreSQL as the connect dialog's server type.
+    fn choose_postgres(&mut self) {
+        self.harness.get(By::new().role(Role::ComboBox).value("SQL Server")).click();
+        self.harness.run_ok();
+        self.click("PostgreSQL");
+    }
+
     /// Fills in and submits the connect dialog; returns the start of the server node's label.
     fn connect(&mut self, info: &sqlkraft::db::ConnectionInfo) -> String {
         // The fields have no accessible names, so find them by what they hold (the defaults
@@ -128,8 +135,12 @@ impl Ui {
         let field = |value: &'static str| By::new().role(Role::TextInput).value(value);
         self.harness.get(field("localhost")).set_text_value_accesskit(&info.server);
         self.harness.run_ok();
+        let postgres = info.engine == sqlkraft::engine::Engine::Postgres;
+        if postgres {
+            self.choose_postgres();
+        }
         if info.auth.needs_password() {
-            self.harness.get(field("sa")).set_text_value_accesskit(&info.user);
+            self.harness.get(field(if postgres { "postgres" } else { "sa" })).set_text_value_accesskit(&info.user);
             self.harness.run_ok();
             self.harness.get_by_role(Role::PasswordInput).set_text_value_accesskit(&info.password);
             self.harness.run_ok();
@@ -142,7 +153,7 @@ impl Ui {
         self.harness.get_by_label("Connect").click();
         self.harness.step();
 
-        let connected = format!("{} (SQL Server", info.server);
+        let connected = format!("{} ({}", info.server, info.engine.label());
         self.wait_until("the server to connect", Duration::from_secs(30), |ui| {
             ui.harness.query_by_label_contains(&connected).is_some()
         });
@@ -177,6 +188,55 @@ fn starts_with_no_servers_and_the_connect_dialog() {
     ui.click("Cancel");
     assert!(!ui.has("Connect to Server"));
     assert!(ui.has(&keys("Press Ctrl+N or click “New Query” to open a query window.")));
+}
+
+#[test]
+fn choosing_postgres_adapts_the_connect_dialog() {
+    let mut ui = Ui::start(Settings::default());
+    assert!(ui.has("Authentication:"));
+    let login = |ui: &Ui, v: &'static str| ui.harness.query(By::new().role(Role::TextInput).value(v)).is_some();
+    assert!(login(&ui, "sa"));
+    ui.choose_postgres();
+    assert!(!ui.has("Authentication:"), "PostgreSQL only has user and password");
+    assert!(login(&ui, "postgres") && !login(&ui, "sa"), "the usual login follows the server type");
+}
+
+/// PostgreSQL through the window: connect, browse, the menus, Select Top 1000 and a script.
+#[test]
+fn live_postgres_connect_browse_and_query() {
+    let Some(info) = common::pg_config() else {
+        eprintln!("skipped: set SQLKRAFT_TEST_PG_SERVER to run PostgreSQL live tests");
+        return;
+    };
+    // A read-only look at the catalog every server has; the live_postgres tests cover more.
+    let mut ui = Ui::start(Settings::default());
+    let connected = ui.connect(&info);
+    ui.expand(&connected, &["Databases", "postgres"]);
+    ui.wait_until("the database folders", Duration::from_secs(10), |ui| ui.harness.query(tree_label("Materialized Views")).is_some());
+    ui.harness.get(tree_label("postgres")).click_secondary();
+    ui.harness.run_ok();
+    assert!(ui.has("Copy name") && !ui.has("Tasks"), "no backup, restore or shrink");
+    ui.click("New Query");
+
+    ui.wait_until("the query window's database", Duration::from_secs(10), |ui| db_combo(ui).as_deref() == Some("postgres"));
+    ui.harness.get_by_role(Role::MultilineTextInput).focus();
+    ui.harness.run_ok();
+    ui.harness.get_by_role(Role::MultilineTextInput).type_text("SELECT $$it; works$$ AS \"Answer\", 42 AS n; SELECT 'second' AS s;");
+    ui.harness.run_ok();
+    ui.harness.key_press(egui::Key::F5);
+    ui.wait_until("the results", Duration::from_secs(10), |ui| ui.has("it; works") && ui.has("second"));
+    assert!(ui.has("Answer") && ui.has("42"));
+
+    // The safety prompt knows PostgreSQL's TRUNCATE, which needs no TABLE.
+    ui.harness.get_by_role(Role::MultilineTextInput).focus();
+    ui.harness.run_ok();
+    ui.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    ui.harness.get_by_role(Role::MultilineTextInput).type_text("TRUNCATE nothing_here");
+    ui.harness.run_ok();
+    ui.harness.key_press(egui::Key::F5);
+    ui.harness.run_ok();
+    assert!(ui.harness.query_by_label_contains("removes every row").is_some());
+    ui.click("Cancel");
 }
 
 #[test]

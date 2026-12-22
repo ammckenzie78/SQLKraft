@@ -6,6 +6,7 @@
 //! user who can see the object can read.
 
 use crate::db::{Cell, ConnectionInfo, ServerFacts};
+use crate::engine::Engine;
 use crate::explorer::{NodeKind, job_id_sql, type_spec};
 use crate::sql::{quote_ident, quote_literal};
 
@@ -31,7 +32,7 @@ pub enum Fmt {
 }
 
 #[derive(Debug, Clone)]
-struct Field {
+pub(crate) struct Field {
     category: &'static str,
     label: &'static str,
     expr: String,
@@ -67,6 +68,19 @@ impl PropQuery {
         Self { sql: sql.trim_end().to_string(), fields }
     }
 
+    pub(crate) fn postgres(fields: Vec<Field>, from: &str) -> Self {
+        let cols: Vec<String> = fields
+            .iter()
+            .map(|f| match f.fmt {
+                Fmt::Date => format!("to_char({}, 'YYYY-MM-DD HH24:MI:SS')", f.expr),
+                Fmt::Bool => format!("({})::int::text", f.expr),
+                _ => format!("({})::text", f.expr),
+            })
+            .collect();
+        let sql = format!("SELECT {}\n{from}", cols.join(",\n       "));
+        Self { sql: sql.trim_end().to_string(), fields }
+    }
+
     /// Turns the first result row into labelled, formatted properties.
     pub fn parse(&self, rows: &[Vec<Cell>]) -> Result<Vec<Property>, String> {
         let Some(row) = rows.first() else {
@@ -85,7 +99,7 @@ impl PropQuery {
     }
 }
 
-fn f(category: &'static str, label: &'static str, expr: impl Into<String>, fmt: Fmt) -> Field {
+pub(crate) fn f(category: &'static str, label: &'static str, expr: impl Into<String>, fmt: Fmt) -> Field {
     Field { category, label, expr: expr.into(), fmt }
 }
 
@@ -260,7 +274,9 @@ pub fn type_name(kind: &NodeKind) -> &'static str {
         NodeKind::Table { .. } => "Table",
         NodeKind::View { .. } => "View",
         NodeKind::Procedure { .. } => "Stored Procedure",
-        NodeKind::Function { .. } => "Function",
+        NodeKind::Function { .. } | NodeKind::PgRoutine { procedure: false, .. } => "Function",
+        NodeKind::PgRoutine { .. } => "Procedure",
+        NodeKind::MatView { .. } => "Materialized View",
         NodeKind::Column { .. } => "Column",
         NodeKind::Index { .. } => "Index",
         NodeKind::Login { .. } => "Login",
@@ -278,14 +294,15 @@ pub fn connection_properties(info: &ConnectionInfo, facts: Option<&ServerFacts>)
     let c = |label, value: String| Property { category: "Connection", label, value };
     let mut v = vec![
         c("Server name", info.server.clone()),
-        c("Authentication", info.auth.label().to_string()),
+        c("Server type", info.engine.label().to_string()),
+        c("Authentication", info.auth_label().to_string()),
         c("User name", info.display_user()),
         c("Encryption", info.encrypt.label().to_string()),
         c("Trust server certificate", if info.trust_server_certificate { "True" } else { "False" }.into()),
     ];
     if let Some(f) = facts {
         v.push(c("Login", f.login.clone()));
-        v.push(c("SPID", f.spid.to_string()));
+        v.push(c(if info.engine == Engine::Postgres { "Process ID" } else { "SPID" }, f.spid.to_string()));
     }
     v
 }
@@ -327,7 +344,15 @@ fn index_columns(d: &str, included: bool) -> String {
     )
 }
 
-/// The properties query for a node, or None for folders.
+/// The query for a node on `engine`, or `None` when it has no properties.
+pub fn query_for(engine: Engine, kind: &NodeKind) -> Option<PropQuery> {
+    match engine {
+        Engine::SqlServer => query(kind),
+        Engine::Postgres => crate::pg::properties::query(kind),
+    }
+}
+
+/// The SQL Server properties query for a node, or None for folders.
 pub fn query(kind: &NodeKind) -> Option<PropQuery> {
     use Fmt::*;
     Some(match kind {
