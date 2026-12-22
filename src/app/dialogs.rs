@@ -217,11 +217,12 @@ impl SqlKraftApp {
                         ui.end_row();
 
                         ui.label("Encrypt:");
-                        egui::ComboBox::from_id_salt("encrypt").width(300.0).selected_text(dialog.info.encrypt.label()).show_ui(
+                        let engine = dialog.info.engine;
+                        egui::ComboBox::from_id_salt("encrypt").width(300.0).selected_text(dialog.info.encrypt.label(engine)).show_ui(
                             ui,
                             |ui| {
                                 for e in [Encrypt::Mandatory, Encrypt::Optional, Encrypt::Off] {
-                                    ui.selectable_value(&mut dialog.info.encrypt, e, e.label());
+                                    ui.selectable_value(&mut dialog.info.encrypt, e, e.label(engine));
                                 }
                             },
                         );

@@ -64,16 +64,18 @@ pub enum Encrypt {
     /// Encrypt the whole session (SSMS "Mandatory").
     #[default]
     Mandatory,
-    /// Encrypt only the login packet (SSMS "Optional").
+    /// SQL Server: encrypt only the login packet (SSMS "Optional"). PostgreSQL: encrypt the whole
+    /// session if the server offers TLS, else nothing (`sslmode=prefer`).
     Optional,
     /// No encryption at all. Only for servers without TLS support.
     Off,
 }
 
 impl Encrypt {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, engine: Engine) -> &'static str {
         match self {
             Encrypt::Mandatory => "Mandatory",
+            Encrypt::Optional if engine == Engine::Postgres => "Optional (if the server supports it)",
             Encrypt::Optional => "Optional (login only)",
             Encrypt::Off => "Off",
         }

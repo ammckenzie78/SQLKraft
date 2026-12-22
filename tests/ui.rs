@@ -152,9 +152,9 @@ impl Ui {
         }
         let encrypt = sqlkraft::db::Encrypt::default();
         if info.encrypt != encrypt {
-            self.harness.get(By::new().role(Role::ComboBox).value(encrypt.label())).click();
+            self.harness.get(By::new().role(Role::ComboBox).value(encrypt.label(info.engine))).click();
             self.harness.run_ok();
-            self.click(info.encrypt.label());
+            self.click(info.encrypt.label(info.engine));
         }
         self.harness.get_by_label("Connect").click();
         self.harness.step();
@@ -205,6 +205,11 @@ fn choosing_postgres_adapts_the_connect_dialog() {
     ui.choose_postgres();
     assert!(!ui.has("Authentication:"), "PostgreSQL only has user and password");
     assert!(login(&ui, "postgres") && !login(&ui, "sa"), "the usual login follows the server type");
+
+    // Optional means something else than on SQL Server, where it still encrypts the login.
+    ui.harness.get(By::new().role(Role::ComboBox).value("Mandatory")).click();
+    ui.harness.run_ok();
+    assert!(ui.has("Optional (if the server supports it)") && !ui.has("Optional (login only)"));
 }
 
 /// PostgreSQL through the window: connect, browse, the menus, Select Top 1000 and a script.

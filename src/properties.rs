@@ -297,7 +297,7 @@ pub fn connection_properties(info: &ConnectionInfo, facts: Option<&ServerFacts>)
         c("Server type", info.engine.label().to_string()),
         c("Authentication", info.auth_label().to_string()),
         c("User name", info.display_user()),
-        c("Encryption", info.encrypt.label().to_string()),
+        c("Encryption", info.encrypt.label(info.engine).to_string()),
         c("Trust server certificate", if info.trust_server_certificate { "True" } else { "False" }.into()),
     ];
     if let Some(f) = facts {
