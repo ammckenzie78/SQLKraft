@@ -1190,3 +1190,24 @@ fn line_commands_in_the_editor() {
     press(&mut ui, egui::Modifiers::COMMAND, egui::Key::U, 1);
     assert_eq!(ui.editor_text(), "FROM t\nSELECT *\nFROM t");
 }
+
+/// Enter starts the new line with the indent of the line it was pressed on; one undo-able edit.
+#[test]
+fn enter_keeps_the_indent() {
+    let mut ui = Ui::start(Settings::default());
+    edit(&mut ui, "SELECT a\n\t  , b");
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::End, 1);
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::Enter, 1);
+    assert_eq!(ui.editor_text(), "SELECT a\n\n\t  , b", "nothing to keep");
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::ArrowDown, 1);
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::End, 1);
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::Enter, 1);
+    type_in_editor(&mut ui, ", 1");
+    assert_eq!(ui.editor_text(), "SELECT a\n\n\t  , b\n\t  , 1");
+    // In the middle of a line, the rest of it moves down to the same indent.
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::ArrowLeft, 1);
+    press(&mut ui, egui::Modifiers::NONE, egui::Key::Enter, 1);
+    assert_eq!(ui.editor_text(), "SELECT a\n\n\t  , b\n\t  , \n\t  1");
+    press(&mut ui, egui::Modifiers::COMMAND, egui::Key::Z, 1);
+    assert_eq!(ui.editor_text(), "SELECT a\n\n\t  , b\n\t  , 1");
+}

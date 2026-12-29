@@ -48,6 +48,7 @@ desktop app, a single binary with no .NET or ODBC, and it runs on Linux, Windows
 - T-SQL syntax highlighting and line numbers.
 - **Ctrl+F** finds in the script (match case, whole word), highlighting every match; Enter / F3
   goes to the next, Shift+Enter / Shift+F3 to the previous. **Ctrl+H** adds Replace and Replace All.
+- **Enter** indents the new line like the one above it.
 - Multi-line editing, as in Visual Studio:
   - **Alt+drag** or **Shift+Alt+arrows** make a box (column) selection; typing, Backspace,
     Delete, cut, copy and paste work on every line of it (a paste with one line per row gives
