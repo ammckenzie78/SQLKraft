@@ -1,7 +1,8 @@
 name: Release
 
 # Push a tag like v0.2.0 (matching the version in Cargo.toml) to publish a release:
-#   1. build .deb packages for amd64 and arm64, a Windows x64 zip and a universal macOS app zip
+#   1. build .deb packages for amd64 and arm64, a Windows x64 zip (plus the bare exe that the
+#      Windows build's updater downloads) and a universal macOS app zip
 #   2. create a GitHub Release with the packages, plain binaries and Windows/macOS zips attached
 #      (the macOS zip is left out if build-macos fails or gets no runner; the rest still ships)
 #   3. rebuild the signed APT repository on GitHub Pages from the latest releases
@@ -103,6 +104,9 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Compress-Archive -Path target/release/sqlkraft.exe, README.md, LICENSE `
             -DestinationPath "dist/sqlkraft-$env:GITHUB_REF_NAME-windows-x64.zip"
+          # The bare exe is what the in-app updater downloads (src/update.rs), checked against
+          # SHA256SUMS. Keep this name in step with update::exe_asset_name.
+          Copy-Item target/release/sqlkraft.exe "dist/sqlkraft-$env:GITHUB_REF_NAME-windows-x64.exe"
 
       - uses: actions/upload-artifact@v7
         with:
