@@ -338,7 +338,8 @@ pub(super) fn after_edit(
     let quoted = value.as_ref().is_some_and(|(s, _)| s.quoted);
     let word = byte_to_char(text, range.start)..byte_to_char(text, range.end);
     let st = &mut tab.completion;
-    let typed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
+    // An indented Enter also arrives as text (see `multi_caret`), but isn't typing a word.
+    let typed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if !t.starts_with('\n'))));
     let qualified = cx.as_ref().is_some_and(|c| !c.qualifier.is_empty());
     let after_dot = prefix.is_empty() && qualified;
     if keys.invoke {

@@ -146,6 +146,13 @@ impl Doc {
         (l0, l1)
     }
 
+    /// The spaces and tabs the line of `idx` starts with, up to `idx`: what a new line made
+    /// there starts with too.
+    pub fn indent_before(&self, idx: usize) -> String {
+        let start = self.line_start(self.line_of(idx));
+        self.chars[start..idx.min(self.chars.len())].iter().take_while(|c| matches!(c, ' ' | '\t')).collect()
+    }
+
     fn word_around(&self, idx: usize) -> Option<(usize, usize)> {
         let mut a = idx.min(self.chars.len());
         let mut b = a;
@@ -315,6 +322,15 @@ impl Multi {
     pub fn insert(&mut self, text: &mut String, s: &str) {
         let s: Vec<char> = s.chars().collect();
         self.edit_each(text, |_, _, sel| replace(sel, &s));
+    }
+
+    /// Enter: a new line at every caret, indented like the one it is on.
+    pub fn new_line(&mut self, text: &mut String) {
+        self.edit_each(text, |doc, _, sel| {
+            let mut s = vec!['\n'];
+            s.extend(doc.indent_before(sel.start().idx).chars());
+            replace(sel, &s)
+        });
     }
 
     /// Pastes `s`: one line per caret when it has a line for each, else all of it at each.
@@ -784,6 +800,22 @@ mod tests {
         m.backspace(&mut text);
         m.backspace(&mut text);
         assert_eq!(text, ", , ");
+    }
+
+    #[test]
+    fn new_lines_keep_the_indent() {
+        let doc = Doc::new("a\n\t  b c\n    ");
+        assert_eq!(doc.indent_before(1), "");
+        assert_eq!(doc.indent_before(2), "", "before the indent");
+        assert_eq!(doc.indent_before(3), "\t", "inside it");
+        assert_eq!(doc.indent_before(7), "\t  ");
+        assert_eq!(doc.indent_before(13), "    ", "a line of only spaces");
+
+        let mut text = "  a\n\tb\nc".to_owned();
+        let mut m = Multi::new([3, 6, 8].map(|i| Sel::caret(Point::at(i))).to_vec(), 0);
+        m.new_line(&mut text);
+        m.insert(&mut text, "x");
+        assert_eq!(text, "  a\n  x\n\tb\n\tx\nc\nx");
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //!   at the caret first), Shift+Alt+; selects every match. Esc goes back to one caret.
 //! - Alt+Up / Alt+Down move the selected lines, Ctrl+D duplicates, Tab / Shift+Tab indent and
 //!   outdent the selected lines, Ctrl+K Ctrl+C / Ctrl+K Ctrl+U comment and uncomment them.
+//! - Enter indents the new line like the one it was pressed on.
 //!
 //! While there is more than one caret this module owns the editing keys (it takes them out
 //! of the input before the `TextEdit` sees them) and paints the carets and selections itself;
@@ -56,6 +57,7 @@ impl MultiCaret {
 enum Act {
     Nothing,
     Insert(String),
+    NewLine,
     Paste(String),
     Copy,
     Cut,
@@ -87,6 +89,11 @@ fn is_shift_alt(m: &Modifiers) -> bool {
     m.alt && m.shift && !m.command && !m.ctrl
 }
 
+/// Enter as egui's `TextEdit` takes it: Shift doesn't matter.
+fn is_enter(e: &Event) -> bool {
+    matches!(e, Event::Key { key: Key::Enter, pressed: true, modifiers: m, .. } if !m.alt && !m.ctrl && !m.command)
+}
+
 /// Before the `TextEdit`: takes the keys this module handles out of the input and applies them
 /// to `text`.
 pub(super) fn before_edit(ctx: &egui::Context, id: Id, text: &mut String, mc: &mut MultiCaret) {
@@ -99,10 +106,10 @@ pub(super) fn before_edit(ctx: &egui::Context, id: Id, text: &mut String, mc: &m
     }
     let state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     let mut single = state.cursor.char_range().map_or(Sel::caret(Point::at(0)), sel_of);
-    let multiline = {
+    let (multiline, indent) = {
         let doc = Doc::new(text);
         let (a, b) = doc.line_span(single);
-        a != b
+        (a != b, doc.indent_before(single.start().idx))
     };
     let multi = mc.multi.is_some();
 
@@ -119,6 +126,9 @@ pub(super) fn before_edit(ctx: &egui::Context, id: Id, text: &mut String, mc: &m
             }
             match classify(&e, &mut mc.chord, multi, multiline) {
                 Some(a) => acts.push(a),
+                // With one caret Enter stays egui's, so it keeps its place among the typed text
+                // and in the undo history; it only gets the indent added.
+                None if !multi && !indent.is_empty() && is_enter(&e) => keep.push(Event::Text(format!("\n{indent}"))),
                 None => keep.push(e),
             }
         }
@@ -164,6 +174,7 @@ pub(super) fn before_edit(ctx: &egui::Context, id: Id, text: &mut String, mc: &m
                 }
             }
             Act::Insert(s) => m.iter_mut().for_each(|m| m.insert(text, &s)),
+            Act::NewLine => m.iter_mut().for_each(|m| m.new_line(text)),
             Act::Paste(s) => m.iter_mut().for_each(|m| m.paste(text, &s)),
             Act::Backspace => m.iter_mut().for_each(|m| m.backspace(text)),
             Act::Delete => m.iter_mut().for_each(|m| m.delete(text)),
@@ -246,7 +257,7 @@ fn classify(e: &Event, chord: &mut bool, multi: bool, multiline: bool) -> Option
             match k {
                 Key::Backspace => Some(Act::Backspace),
                 Key::Delete => Some(Act::Delete),
-                Key::Enter => Some(Act::Insert("\n".into())),
+                Key::Enter => Some(Act::NewLine),
                 Key::Escape => Some(Act::Collapse),
                 Key::ArrowLeft => Some(Act::Move(if word { Move::WordLeft } else { Move::Left }, m.shift)),
                 Key::ArrowRight => Some(Act::Move(if word { Move::WordRight } else { Move::Right }, m.shift)),
