@@ -307,6 +307,8 @@ fn replace_all(tab: &mut QueryTab) {
     }
     out.push_str(&tab.text[at..]);
     tab.text = out;
+    // The kept selection pointed into the old text.
+    tab.selection = None;
     tab.find.key = 0;
     tab.find.note = Some(format!("Replaced {} occurrence{}", matches.len(), if matches.len() == 1 { "" } else { "s" }));
 }

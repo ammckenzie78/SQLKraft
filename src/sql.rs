@@ -1,5 +1,7 @@
 //! T-SQL text utilities: batch splitting on `GO`, quoting, and a tokenizer for highlighting.
 
+use crate::engine::Engine;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Batch {
     pub text: String,
@@ -310,14 +312,14 @@ pub const SUMMARY_SCAN_BYTES: usize = 4096;
 /// if the script starts with one, else its first statement that reads or changes something
 /// (`SELECT Orders`, `UPDATE Customers`, `EXEC usp_Load`, `CREATE PROCEDURE usp_X`), else its
 /// first line. Only the first [`SUMMARY_SCAN_BYTES`] are read. `None` for a blank script.
-pub fn summarize(text: &str) -> Option<String> {
+pub fn summarize(engine: Engine, text: &str) -> Option<String> {
     const MAX_CHARS: usize = 40;
     let mut end = text.len().min(SUMMARY_SCAN_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     let text = &text[..end];
-    let toks: Vec<(Tok, &str)> = tokenize(text).into_iter().map(|(t, r)| (t, &text[r])).collect();
+    let toks: Vec<(Tok, &str)> = engine.tokenize(text).into_iter().map(|(t, r)| (t, &text[r])).collect();
 
     // A script that starts with a comment is usually titled by it.
     if let Some((Tok::Comment, c)) = toks.iter().find(|(t, _)| *t != Tok::Whitespace) {
@@ -332,7 +334,7 @@ pub fn summarize(text: &str) -> Option<String> {
 
     let sig: Vec<(Tok, &str)> = toks.into_iter().filter(|(t, _)| !matches!(t, Tok::Whitespace | Tok::Comment)).collect();
     let is = |i: usize, w: &str| sig.get(i).is_some_and(|(_, s)| s.eq_ignore_ascii_case(w));
-    // A (possibly dotted, bracketed) object name starting at `i`, without a `dbo.` prefix.
+    // A (possibly dotted, bracketed) object name starting at `i`, without a `dbo.` (`public.`) prefix.
     let name_at = |mut i: usize| -> Option<String> {
         let mut parts = Vec::new();
         loop {
@@ -347,7 +349,7 @@ pub fn summarize(text: &str) -> Option<String> {
                 break;
             }
         }
-        if parts.len() > 1 && parts[parts.len() - 2].eq_ignore_ascii_case("dbo") {
+        if parts.len() > 1 && parts[parts.len() - 2].eq_ignore_ascii_case(engine.default_schema()) {
             parts.remove(parts.len() - 2);
         }
         (!parts.is_empty()).then(|| parts.join("."))
@@ -374,6 +376,7 @@ pub fn summarize(text: &str) -> Option<String> {
                 name_at(j).unwrap_or_default()
             }
             "UPDATE" => name_at(i + 1).unwrap_or_default(),
+            "CALL" => name_at(i + 1).unwrap_or_default(),
             "EXEC" | "EXECUTE" => {
                 // EXEC @rc = dbo.usp_X
                 let j = if sig.get(i + 1).is_some_and(|(t, _)| *t == Tok::Variable) && is(i + 2, "=") { i + 3 } else { i + 1 };
@@ -386,7 +389,7 @@ pub fn summarize(text: &str) -> Option<String> {
             "TRUNCATE" => name_at(if is(i + 1, "TABLE") { i + 2 } else { i + 1 }).unwrap_or_default(),
             "CREATE" | "ALTER" | "DROP" => {
                 let mut j = i + 1;
-                if is(j, "OR") && is(j + 1, "ALTER") {
+                if is(j, "OR") && (is(j + 1, "ALTER") || is(j + 1, "REPLACE")) {
                     j += 2;
                 }
                 // The object type: PROCEDURE, TABLE, NONCLUSTERED INDEX, ...
@@ -398,8 +401,8 @@ pub fn summarize(text: &str) -> Option<String> {
                     kind.push(s.to_ascii_uppercase());
                     j += 1;
                 }
-                if is(j, "IF") && is(j + 1, "EXISTS") {
-                    j += 2;
+                if is(j, "IF") {
+                    j += if is(j + 1, "NOT") { 3 } else { 2 };
                 }
                 let kind = kind.join(" ").replace("PROC ", "PROCEDURE ");
                 let kind = if kind == "PROC" { "PROCEDURE".to_string() } else { kind };
@@ -481,7 +484,7 @@ mod tests {
 
     #[test]
     fn summaries() {
-        let s = |t: &str| summarize(t);
+        let s = |t: &str| summarize(Engine::SqlServer, t);
         assert_eq!(s(""), None);
         assert_eq!(s("  \n\n"), None);
         assert_eq!(s("SELECT * FROM dbo.Orders o JOIN Customers c ON 1=1").as_deref(), Some("SELECT Orders"));

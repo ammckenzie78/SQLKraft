@@ -2,7 +2,8 @@
 //!
 //! Every query window and every Object Explorer server owns its own `Session`: a tokio task that
 //! holds one `tiberius::Client` and processes requests one at a time, just like SSMS keeps one
-//! connection (one SPID) per query window.
+//! connection (one SPID) per query window. PostgreSQL connections have their own worker, in
+//! [`crate::pg::session`], behind the same [`Session`].
 
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
@@ -18,6 +19,7 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::capture::{self, Captured};
+use crate::engine::Engine;
 use crate::sql::{Batch, quote_ident};
 
 pub type SqlClient = Client<Compat<TcpStream>>;
@@ -62,16 +64,18 @@ pub enum Encrypt {
     /// Encrypt the whole session (SSMS "Mandatory").
     #[default]
     Mandatory,
-    /// Encrypt only the login packet (SSMS "Optional").
+    /// SQL Server: encrypt only the login packet (SSMS "Optional"). PostgreSQL: encrypt the whole
+    /// session if the server offers TLS, else nothing (`sslmode=prefer`).
     Optional,
     /// No encryption at all. Only for servers without TLS support.
     Off,
 }
 
 impl Encrypt {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, engine: Engine) -> &'static str {
         match self {
             Encrypt::Mandatory => "Mandatory",
+            Encrypt::Optional if engine == Engine::Postgres => "Optional (if the server supports it)",
             Encrypt::Optional => "Optional (login only)",
             Encrypt::Off => "Off",
         }
@@ -80,6 +84,8 @@ impl Encrypt {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConnectionInfo {
+    #[serde(default)]
+    pub engine: Engine,
     pub server: String,
     pub auth: AuthKind,
     pub user: String,
@@ -101,6 +107,7 @@ fn default_timeout() -> u64 {
 impl Default for ConnectionInfo {
     fn default() -> Self {
         Self {
+            engine: Engine::SqlServer,
             server: "localhost".into(),
             auth: AuthKind::SqlServer,
             user: "sa".into(),
@@ -119,6 +126,27 @@ impl ConnectionInfo {
         match self.auth {
             AuthKind::Integrated => whoami(),
             _ => self.user.clone(),
+        }
+    }
+
+    /// Identifies the server in per-server settings. SQL Server's is the bare name, as saved
+    /// before other engines were supported.
+    pub fn server_key(&self) -> String {
+        match self.engine {
+            Engine::SqlServer => self.server.to_lowercase(),
+            Engine::Postgres => format!("postgresql://{}", self.server.to_lowercase()),
+        }
+    }
+
+    /// Same server and login, whatever the database.
+    pub fn same_login(&self, other: &ConnectionInfo) -> bool {
+        self.server_key() == other.server_key() && self.user == other.user && self.auth == other.auth
+    }
+
+    pub fn auth_label(&self) -> &'static str {
+        match self.engine {
+            Engine::SqlServer => self.auth.label(),
+            Engine::Postgres => "Password",
         }
     }
 
@@ -309,9 +337,12 @@ pub enum Event {
 pub type FetchResult = anyhow::Result<(Vec<ColumnMeta>, Vec<Vec<Cell>>)>;
 
 pub enum Request {
-    Execute { batches: Vec<Batch>, cancel: CancellationToken },
+    /// `db` runs it in that database, for engines without `USE` (PostgreSQL); see
+    /// [`Session::execute_in`].
+    Execute { batches: Vec<Batch>, db: Option<String>, cancel: CancellationToken },
     /// Run a query and hand back its first result set; used by Object Explorer & scripting.
-    Fetch { sql: String, reply: oneshot::Sender<FetchResult>, timeout: Option<Duration> },
+    /// `db` as in [`Session::fetch_in`].
+    Fetch { sql: String, db: Option<String>, reply: oneshot::Sender<FetchResult>, timeout: Option<Duration> },
     UseDatabase(String),
     Close,
 }
@@ -328,14 +359,33 @@ impl Session {
     pub fn spawn(rt: &tokio::runtime::Handle, info: ConnectionInfo, repaint: Repaint) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (etx, erx) = std_mpsc::channel();
-        rt.spawn(worker(info.clone(), rx, etx, repaint));
+        let out = Out { tx: etx, repaint };
+        match info.engine {
+            Engine::SqlServer => rt.spawn(worker(info.clone(), rx, out)),
+            Engine::Postgres => rt.spawn(crate::pg::session::worker(info.clone(), rx, out)),
+        };
         Self { tx, events: erx, info, cancel: None }
     }
 
     pub fn execute(&mut self, batches: Vec<Batch>) {
+        self.send_execute(None, batches);
+    }
+
+    /// Runs `batches` in database `db`, which stays the connection's current database.
+    pub fn execute_in(&mut self, db: &str, mut batches: Vec<Batch>) {
+        match self.info.engine {
+            Engine::SqlServer => {
+                batches.insert(0, Batch { text: format!("USE {}", quote_ident(db)), start_line: 0, repeat: 1 });
+                self.send_execute(None, batches);
+            }
+            Engine::Postgres => self.send_execute(Some(db.to_string()), batches),
+        }
+    }
+
+    fn send_execute(&mut self, db: Option<String>, batches: Vec<Batch>) {
         let cancel = CancellationToken::new();
         self.cancel = Some(cancel.clone());
-        let _ = self.tx.send(Request::Execute { batches, cancel });
+        let _ = self.tx.send(Request::Execute { batches, db, cancel });
     }
 
     pub fn cancel(&mut self) {
@@ -345,8 +395,15 @@ impl Session {
     }
 
     pub fn fetch(&self, sql: impl Into<String>) -> oneshot::Receiver<FetchResult> {
+        self.fetch_in(None, sql)
+    }
+
+    /// Like [`Session::fetch`], for a query about database `db`. PostgreSQL can only read the
+    /// database it is connected to, so it runs there; SQL Server queries name the database
+    /// themselves and ignore it.
+    pub fn fetch_in(&self, db: Option<&str>, sql: impl Into<String>) -> oneshot::Receiver<FetchResult> {
         let (reply, rx) = oneshot::channel();
-        let _ = self.tx.send(Request::Fetch { sql: sql.into(), reply, timeout: None });
+        let _ = self.tx.send(Request::Fetch { sql: sql.into(), db: db.map(String::from), reply, timeout: None });
         rx
     }
 
@@ -354,7 +411,7 @@ impl Session {
     /// (and reopened on the next request), which also ends the query on the server.
     pub fn fetch_within(&self, sql: impl Into<String>, timeout: Duration) -> oneshot::Receiver<FetchResult> {
         let (reply, rx) = oneshot::channel();
-        let _ = self.tx.send(Request::Fetch { sql: sql.into(), reply, timeout: Some(timeout) });
+        let _ = self.tx.send(Request::Fetch { sql: sql.into(), db: None, reply, timeout: Some(timeout) });
         rx
     }
 
@@ -370,13 +427,13 @@ impl Drop for Session {
     }
 }
 
-struct Out {
+pub(crate) struct Out {
     tx: std_mpsc::Sender<Event>,
     repaint: Repaint,
 }
 
 impl Out {
-    fn send(&self, e: Event) {
+    pub(crate) fn send(&self, e: Event) {
         let _ = self.tx.send(e);
         (self.repaint)();
     }
@@ -385,10 +442,8 @@ impl Out {
 async fn worker(
     info: ConnectionInfo,
     mut rx: mpsc::UnboundedReceiver<Request>,
-    tx: std_mpsc::Sender<Event>,
-    repaint: Repaint,
+    out: Out,
 ) {
-    let out = Out { tx, repaint };
     let mut client = match open(&info, &out).await {
         Some(c) => Some(c),
         None => return,
@@ -406,8 +461,8 @@ async fn worker(
             continue;
         };
         let healthy = match req {
-            Request::Execute { batches, cancel } => run_batches(c, &batches, &cancel, &out).await,
-            Request::Fetch { sql, reply, timeout } => {
+            Request::Execute { batches, cancel, .. } => run_batches(c, &batches, &cancel, &out).await,
+            Request::Fetch { sql, reply, timeout, .. } => {
                 let (r, timed_out) = match timeout {
                     None => (fetch(c, &sql).await, false),
                     Some(t) => match tokio::time::timeout(t, fetch(c, &sql)).await {

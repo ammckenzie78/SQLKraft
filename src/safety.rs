@@ -6,8 +6,12 @@
 //! names don't count. A `WHERE` only counts at the statement's own parenthesis depth (one in a
 //! subquery filters the subquery, not the target). `TOP (n)` counts as a filter. Temp tables
 //! and table variables (`#t`, `@t`) are skipped: emptying those is routine.
+//!
+//! PostgreSQL needs its own rules ([`in_statement`]): `;` is required between statements, and
+//! `DELETE`, `UPDATE` and `TRUNCATE` are ordinary words that may name a column.
 
-use crate::sql::{Tok, split_batches, tokenize};
+use crate::engine::Engine;
+use crate::sql::Tok;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnfilteredWrite {
@@ -46,8 +50,12 @@ const NOT_A_STATEMENT_AFTER: &[&str] = &["ON", "FOR", "AFTER", "OF", "THEN", "GR
 
 /// Every unfiltered write in `script`, which may hold several `GO` batches. `line_offset` is
 /// added to the reported lines (the editor passes the selection's first line).
-pub fn unfiltered_writes(script: &str, line_offset: usize) -> Vec<UnfilteredWrite> {
-    split_batches(script, line_offset).iter().flat_map(|b| in_batch(&b.text, b.start_line)).collect()
+pub fn unfiltered_writes(engine: Engine, script: &str, line_offset: usize) -> Vec<UnfilteredWrite> {
+    let check = match engine {
+        Engine::SqlServer => in_batch,
+        Engine::Postgres => in_statement,
+    };
+    engine.split_batches(script, line_offset).iter().flat_map(|b| check(&words(engine, &b.text, b.start_line))).collect()
 }
 
 /// A significant token: upper-cased text (brackets kept), kind, and line.
@@ -58,11 +66,11 @@ struct Word {
     line: usize,
 }
 
-fn words(text: &str, line_offset: usize) -> Vec<Word> {
+fn words(engine: Engine, text: &str, line_offset: usize) -> Vec<Word> {
     let mut out = Vec::new();
     let mut line = line_offset;
     let mut pos = 0;
-    for (kind, range) in tokenize(text) {
+    for (kind, range) in engine.tokenize(text) {
         line += text[pos..range.start].matches('\n').count();
         pos = range.start;
         if !matches!(kind, Tok::Whitespace | Tok::Comment) {
@@ -77,8 +85,7 @@ fn is_word(w: &Word, s: &str) -> bool {
     matches!(w.kind, Tok::Keyword | Tok::Identifier | Tok::Function) && w.up == s
 }
 
-fn in_batch(text: &str, line_offset: usize) -> Vec<UnfilteredWrite> {
-    let w = words(text, line_offset);
+fn in_batch(w: &[Word]) -> Vec<UnfilteredWrite> {
     let mut found = Vec::new();
     for i in 0..w.len() {
         let Some(verb) = ["DELETE", "UPDATE", "TRUNCATE"].into_iter().find(|v| is_word(&w[i], v)) else {
@@ -92,9 +99,68 @@ fn in_batch(text: &str, line_offset: usize) -> Vec<UnfilteredWrite> {
         if next.is_some_and(|n| n.up == "(" || is_word(n, "STATISTICS")) {
             continue;
         }
-        if let Some(hit) = check_statement(&w, i, verb) {
+        if let Some(hit) = check_statement(w, i, verb) {
             found.push(hit);
         }
+    }
+    found
+}
+
+/// The words a PostgreSQL `DELETE`, `UPDATE` or `TRUNCATE` can come after, besides starting the
+/// statement: in or after a `WITH` query's parentheses, in a `BEGIN ATOMIC` body, a rule or
+/// `PREPARE`, and after `EXPLAIN ANALYZE` (which runs it).
+const PG_STATEMENT_AFTER: &[&str] = &[";", "(", ")", "ALSO", "ANALYZE", "AS", "ATOMIC", "INSTEAD", "VERBOSE"];
+
+/// Unfiltered writes in one PostgreSQL statement.
+fn in_statement(w: &[Word]) -> Vec<UnfilteredWrite> {
+    let mut found = Vec::new();
+    let explain = w.first().is_some_and(|t| is_word(t, "EXPLAIN"));
+    for i in 0..w.len() {
+        let Some(verb) = ["DELETE", "UPDATE", "TRUNCATE"].into_iter().find(|v| is_word(&w[i], v)) else {
+            continue;
+        };
+        if i > 0 && !PG_STATEMENT_AFTER.contains(&w[i - 1].up.as_str()) {
+            continue;
+        }
+        // Plain EXPLAIN only plans it.
+        if explain && !w[..i].iter().any(|t| is_word(t, "ANALYZE")) {
+            continue;
+        }
+        // The rest of this statement: to its `;` or the `)` closing the parentheses it is in.
+        let mut depth = 0i32;
+        let end = w[i..].iter().position(|t| {
+            depth += i32::from(t.up == "(") - i32::from(t.up == ")");
+            depth < 0 || (depth == 0 && t.up == ";")
+        });
+        let rest = &w[i + 1..end.map_or(w.len(), |e| i + e)];
+        let mut j = 0;
+        let mut skip = |s: &str| {
+            let hit = rest.get(j).is_some_and(|t| is_word(t, s));
+            j += usize::from(hit);
+            hit
+        };
+        match verb {
+            "TRUNCATE" => {
+                skip("TABLE");
+            }
+            // `DELETE` always has its FROM; without one this is a name.
+            "DELETE" if !skip("FROM") => continue,
+            _ => {}
+        }
+        skip("ONLY");
+        let Some(target) = target_name(rest, j) else { continue };
+        let mut depth = 0i32;
+        let mut has = |s: &str| {
+            depth = 0;
+            rest.iter().any(|t| {
+                depth += i32::from(t.up == "(") - i32::from(t.up == ")");
+                depth == 0 && is_word(t, s)
+            })
+        };
+        if (verb == "UPDATE" && !has("SET")) || (verb != "TRUNCATE" && has("WHERE")) {
+            continue;
+        }
+        found.push(UnfilteredWrite { verb, target, line: w[i].line });
     }
     found
 }
@@ -186,7 +252,7 @@ mod tests {
     use super::*;
 
     fn verbs(sql: &str) -> Vec<(&'static str, String)> {
-        unfiltered_writes(sql, 0).into_iter().map(|u| (u.verb, u.target)).collect()
+        unfiltered_writes(Engine::SqlServer, sql, 0).into_iter().map(|u| (u.verb, u.target)).collect()
     }
 
     #[test]
@@ -238,6 +304,49 @@ mod tests {
         }
     }
 
+    fn pg(sql: &str) -> Vec<(&'static str, String)> {
+        unfiltered_writes(Engine::Postgres, sql, 0).into_iter().map(|u| (u.verb, u.target)).collect()
+    }
+
+    #[test]
+    fn postgres_flags_writes_without_where() {
+        for (q, verb, target) in [
+            ("DELETE FROM public.orders", "DELETE", "public.orders"),
+            ("delete from only \"Order Lines\";", "DELETE", "\"Order Lines\""),
+            ("DELETE FROM a USING b", "DELETE", "a"),
+            ("UPDATE t SET a = (SELECT max(b) FROM u WHERE u.id = 1)", "UPDATE", "t"),
+            ("UPDATE t SET a = CASE WHEN b THEN 1 END RETURNING *", "UPDATE", "t"),
+            ("TRUNCATE log", "TRUNCATE", "log"),
+            ("TRUNCATE TABLE ONLY log CASCADE", "TRUNCATE", "log"),
+            ("WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone WHERE x = 1", "DELETE", "t"),
+            ("WITH c AS (SELECT 1 WHERE true) UPDATE t SET a = 1", "UPDATE", "t"),
+            ("EXPLAIN (ANALYZE, BUFFERS) DELETE FROM t", "DELETE", "t"),
+            ("BEGIN; DELETE FROM t; SELECT 1 WHERE true", "DELETE", "t"),
+        ] {
+            assert_eq!(pg(q), vec![(verb, target.to_string())], "{q}");
+        }
+    }
+
+    #[test]
+    fn postgres_allows_filtered_and_unrelated_statements() {
+        for q in [
+            "DELETE FROM t WHERE id = 5",
+            "UPDATE t SET open = true, set = 1 WHERE id = 5",
+            "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1",
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t FOR NO KEY UPDATE OF t",
+            "SELECT delete, update FROM audit",
+            "SELECT $$DELETE FROM t$$, E'it\\'s; DELETE FROM t'",
+            "CREATE TRIGGER x BEFORE UPDATE OR DELETE OR TRUNCATE ON t EXECUTE FUNCTION f()",
+            "GRANT SELECT, UPDATE, DELETE, TRUNCATE ON t TO bob",
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES u ON DELETE CASCADE ON UPDATE SET NULL",
+            "EXPLAIN DELETE FROM t",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1 WHEN NOT MATCHED THEN DO NOTHING",
+        ] {
+            assert_eq!(pg(q), vec![], "{q}");
+        }
+    }
+
     #[test]
     fn statement_ends_before_a_later_where() {
         assert_eq!(verbs("DELETE FROM a\nSELECT * FROM b WHERE x = 1").len(), 1);
@@ -249,7 +358,7 @@ mod tests {
 
     #[test]
     fn reports_lines_across_batches_and_offset() {
-        let found = unfiltered_writes("SELECT 1\nGO\n\nUPDATE t SET a = 1\nDELETE u", 10);
+        let found = unfiltered_writes(Engine::SqlServer, "SELECT 1\nGO\n\nUPDATE t SET a = 1\nDELETE u", 10);
         assert_eq!(found.iter().map(|u| u.line).collect::<Vec<_>>(), vec![13, 14]);
         assert_eq!(found[0].to_string(), "Line 14: UPDATE t has no WHERE clause");
         assert_eq!(found[1].to_string(), "Line 15: DELETE u has no WHERE clause");

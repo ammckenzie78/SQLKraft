@@ -13,6 +13,7 @@ use super::find;
 use super::results::{ResultGrid, ResultView, results_pane};
 use super::{ConnState, SqlKraftApp, keys};
 use crate::db::{ConnectionInfo, Event, FetchResult, Message, Repaint, ServerFacts, Session};
+use crate::engine::Engine;
 use crate::sql;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,7 +44,8 @@ pub(super) struct QueryTab {
     pub(super) elapsed: Duration,
     pub(super) view: ResultView,
     pub(super) show_results: bool,
-    /// Char range of the editor selection as of the last frame.
+    /// Char range of the editor selection as of the last frame. Kept while the editor is
+    /// unfocused (e.g. a menu is open), so Execute still runs just the highlighted text.
     pub(super) selection: Option<(usize, usize)>,
     /// (grid index, row, col)
     pub(super) selected_cell: Option<(usize, usize, usize)>,
@@ -52,6 +54,8 @@ pub(super) struct QueryTab {
     pub(super) focus_editor: bool,
     pub(super) completion: CompletionState,
     pub(super) find: super::find::FindState,
+    /// Box selection and multiple carets in the editor.
+    pub(super) multi: super::multi_caret::MultiCaret,
     /// [`sql::summarize`] of the text, keyed by a hash of the part it reads.
     summary_cache: Option<(u64, Option<String>)>,
 }
@@ -84,8 +88,14 @@ impl QueryTab {
             focus_editor: true,
             completion: CompletionState::default(),
             find: Default::default(),
+            multi: Default::default(),
             summary_cache: None,
         }
+    }
+
+    /// The connection's engine, which decides how the text is highlighted, split and checked.
+    pub(super) fn engine(&self) -> Engine {
+        self.session.as_ref().map(|s| s.info.engine).unwrap_or_default()
     }
 
     pub(super) fn dirty(&self) -> bool {
@@ -102,10 +112,11 @@ impl QueryTab {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             self.text[..end].hash(&mut h);
+            self.engine().hash(&mut h);
             h.finish()
         };
         if self.summary_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            self.summary_cache = Some((key, sql::summarize(&self.text)));
+            self.summary_cache = Some((key, sql::summarize(self.engine(), &self.text)));
         }
         self.summary_cache.as_ref().and_then(|(_, s)| s.as_deref())
     }
@@ -187,7 +198,7 @@ impl SqlKraftApp {
             _ => (tab.text.clone(), 0),
         };
         if self.settings.confirm_unfiltered_writes {
-            let found = crate::safety::unfiltered_writes(&text, offset);
+            let found = crate::safety::unfiltered_writes(tab.engine(), &text, offset);
             if !found.is_empty() {
                 self.prompt = Some(Prompt::UnfilteredWrite { tab: tab.id, text, line_offset: offset, found });
                 return;
@@ -203,13 +214,14 @@ impl SqlKraftApp {
         if tab.status == ExecStatus::Running {
             return;
         }
-        let batches = sql::split_batches(text, offset);
+        let batches = tab.engine().split_batches(text, offset);
         if batches.is_empty() {
             return;
         }
+        let engine = tab.engine();
         let Some(session) = tab.session.as_mut() else { return };
         session.execute(batches);
-        tab.completion.ran_ddl = crate::completion::has_ddl(text);
+        tab.completion.ran_ddl = crate::completion::script_has_ddl(engine, text);
         tab.results.clear();
         tab.messages.clear();
         tab.selected_cell = None;

@@ -5,6 +5,7 @@ use eframe::egui::{self, Color32, Key};
 use super::query_tab::apply_tab_event;
 use super::{SqlKraftApp, server_entry};
 use crate::db::{AuthKind, ConnectionInfo, Encrypt, Event, Session};
+use crate::engine::Engine;
 use crate::explorer::NameMatch;
 use crate::safety::UnfilteredWrite;
 
@@ -42,6 +43,18 @@ fn prompt_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Button::new(text).min_size(egui::vec2(96.0, 30.0)))
 }
 
+/// After the server type changed from `before`: the other engine's usual login, unless the user
+/// typed one, and no authentication kinds PostgreSQL doesn't have.
+fn switch_engine(info: &mut ConnectionInfo, before: Engine) {
+    let login = |e: Engine| if e == Engine::Postgres { "postgres" } else { "sa" };
+    if info.user.is_empty() || info.user == login(before) {
+        info.user = login(info.engine).into();
+    }
+    if info.engine == Engine::Postgres {
+        info.auth = AuthKind::SqlServer;
+    }
+}
+
 impl SqlKraftApp {
     pub(super) fn open_dialog(&mut self, purpose: DialogPurpose, info: ConnectionInfo) {
         let focus_password = info.auth.needs_password() && !info.user.is_empty();
@@ -76,7 +89,7 @@ impl SqlKraftApp {
                 tab.attach(session);
                 apply_tab_event(tab, Event::Connected(facts), 0);
                 // Also show it in Object Explorer, like SSMS does on first connect.
-                if !self.servers.iter().any(|s| s.info.server == info.server && s.info.user == info.user) {
+                if !self.servers.iter().any(|s| s.info.same_login(&info)) {
                     let s = Session::spawn(&self.rt, info.clone(), self.repaint.clone());
                     self.servers.push(server_entry(info, s, None));
                 }
@@ -115,19 +128,35 @@ impl SqlKraftApp {
             .show(ctx, |ui| {
                 ui.add_enabled_ui(!connecting, |ui| {
                     egui::Grid::new("connect_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label("Server type:");
+                        let before = dialog.info.engine;
+                        egui::ComboBox::from_id_salt("engine").width(300.0).selected_text(before.label()).show_ui(ui, |ui| {
+                            for e in Engine::ALL {
+                                ui.selectable_value(&mut dialog.info.engine, e, e.label());
+                            }
+                        });
+                        if dialog.info.engine != before {
+                            switch_engine(&mut dialog.info, before);
+                        }
+                        let postgres = dialog.info.engine == Engine::Postgres;
+                        ui.end_row();
+
                         ui.label("Server name:");
                         ui.horizontal(|ui| {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut dialog.info.server)
                                     .desired_width(260.0)
-                                    .hint_text("host, host,port or host\\INSTANCE"),
+                                    .hint_text(if postgres { "host or host:port" } else { "host, host,port or host\\INSTANCE" }),
                             );
                             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                                 connect = true;
                             }
                             egui::ComboBox::from_id_salt("recent").selected_text("").width(20.0).show_ui(ui, |ui| {
                                 for r in &recent {
-                                    let label = format!("{}  ({})", r.server, r.display_user());
+                                    let label = match r.engine {
+                                        Engine::SqlServer => format!("{}  ({})", r.server, r.display_user()),
+                                        e => format!("{}  ({}, {})", r.server, r.display_user(), e.label()),
+                                    };
                                     if ui.selectable_label(false, label).clicked() {
                                         dialog.info = r.clone();
                                         dialog.focus_password = r.auth.needs_password();
@@ -137,23 +166,30 @@ impl SqlKraftApp {
                         });
                         ui.end_row();
 
-                        ui.label("Authentication:");
-                        egui::ComboBox::from_id_salt("auth").width(300.0).selected_text(dialog.info.auth.label()).show_ui(
-                            ui,
-                            |ui| {
-                                for k in AuthKind::available() {
-                                    ui.selectable_value(&mut dialog.info.auth, k, k.label());
-                                }
-                            },
-                        );
-                        ui.end_row();
+                        // PostgreSQL logins are a user and password.
+                        if !postgres {
+                            ui.label("Authentication:");
+                            egui::ComboBox::from_id_salt("auth").width(300.0).selected_text(dialog.info.auth.label()).show_ui(
+                                ui,
+                                |ui| {
+                                    for k in AuthKind::available() {
+                                        ui.selectable_value(&mut dialog.info.auth, k, k.label());
+                                    }
+                                },
+                            );
+                            ui.end_row();
+                        }
 
                         let needs_pw = dialog.info.auth.needs_password();
                         ui.label("Login:");
                         ui.add_enabled(
                             needs_pw,
                             egui::TextEdit::singleline(&mut dialog.info.user).desired_width(300.0).hint_text(
-                                if dialog.info.auth == AuthKind::Windows { "DOMAIN\\user" } else { "sa" },
+                                match dialog.info.auth {
+                                    _ if postgres => "postgres",
+                                    AuthKind::Windows => "DOMAIN\\user",
+                                    _ => "sa",
+                                },
                             ),
                         );
                         ui.end_row();
@@ -176,16 +212,17 @@ impl SqlKraftApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut dialog.info.database)
                                 .desired_width(300.0)
-                                .hint_text("<default>"),
+                                .hint_text(if postgres { crate::pg::session::DEFAULT_DATABASE } else { "<default>" }),
                         );
                         ui.end_row();
 
                         ui.label("Encrypt:");
-                        egui::ComboBox::from_id_salt("encrypt").width(300.0).selected_text(dialog.info.encrypt.label()).show_ui(
+                        let engine = dialog.info.engine;
+                        egui::ComboBox::from_id_salt("encrypt").width(300.0).selected_text(dialog.info.encrypt.label(engine)).show_ui(
                             ui,
                             |ui| {
                                 for e in [Encrypt::Mandatory, Encrypt::Optional, Encrypt::Off] {
-                                    ui.selectable_value(&mut dialog.info.encrypt, e, e.label());
+                                    ui.selectable_value(&mut dialog.info.encrypt, e, e.label(engine));
                                 }
                             },
                         );
@@ -343,8 +380,8 @@ impl SqlKraftApp {
 
     /// Filter Settings for a server's Databases folder. Changes apply (and save) as you edit.
     pub(super) fn db_filter_dialog(&mut self, ctx: &egui::Context) {
-        let Some(server) = self.db_filter_window.clone() else { return };
-        let key = server.to_lowercase();
+        let Some(info) = &self.db_filter_window else { return };
+        let (server, key) = (info.server.clone(), info.server_key());
         let mut f = self.settings.db_filters.get(&key).cloned().unwrap_or_default();
         let mut open = true;
         let mut close = false;
@@ -400,7 +437,7 @@ impl SqlKraftApp {
         let mut open = true;
         egui::Window::new("About SQLKraft").open(&mut open).collapsible(false).show(ctx, |ui| {
             ui.heading(format!("SQLKraft {}", env!("CARGO_PKG_VERSION")));
-            ui.label("A SQL Server management studio for Linux, written in Rust.");
+            ui.label("A SQL Server and PostgreSQL management studio, written in Rust.");
             ui.add_space(8.0);
             egui::Grid::new("keys").striped(true).show(ui, |ui| {
                 for (k, d) in [

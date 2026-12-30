@@ -287,41 +287,116 @@ fn table_name(t: &Target) -> String {
     format!("{}.{}.{}", quote_ident(&t.db), quote_ident(&t.schema), quote_ident(&t.table))
 }
 
-/// The table's row count from `sys.partitions` (heap or clustered index), named through the
-/// database so the session's current database never matters.
+/// What [`size_query`] tells about the table and column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Size {
+    /// Rows in the table (heap or clustered index).
+    pub rows: u64,
+    /// The column is the first key of a usable rowstore index (not filtered, disabled or
+    /// hypothetical), so its distinct values can be walked with seeks.
+    pub indexed: bool,
+}
+
+/// The table's row count from `sys.partitions` (heap or clustered index), and whether the
+/// column leads an index, named through the database so the session's current database never
+/// matters.
 pub fn size_query(t: &Target) -> String {
+    let db = quote_ident(&t.db);
+    let obj = quote_literal(&table_name(t));
     format!(
-        "SELECT CAST(ISNULL(SUM(p.rows), 0) AS bigint) FROM {}.sys.partitions p \
-         WHERE p.object_id = OBJECT_ID({}) AND p.index_id IN (0, 1)",
-        quote_ident(&t.db),
-        quote_literal(&table_name(t)),
+        "SELECT CAST(ISNULL(SUM(p.rows), 0) AS bigint), \
+         CAST(CASE WHEN EXISTS (SELECT 1 FROM {db}.sys.indexes i \
+         JOIN {db}.sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+         JOIN {db}.sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+         WHERE i.object_id = OBJECT_ID({obj}) AND i.type IN (1, 2) AND ic.key_ordinal = 1 \
+         AND i.has_filter = 0 AND i.is_disabled = 0 AND i.is_hypothetical = 0 AND c.name = {col}) \
+         THEN 1 ELSE 0 END AS int) \
+         FROM {db}.sys.partitions p WHERE p.object_id = OBJECT_ID({obj}) AND p.index_id IN (0, 1)",
+        col = quote_literal(&t.column.name),
     )
 }
 
+/// The row of [`size_query`].
+pub fn size_from_rows(rows: &[Vec<crate::db::Cell>]) -> Size {
+    let cell = |i: usize| rows.first().and_then(|r| r.get(i).cloned().flatten());
+    Size {
+        rows: cell(0).and_then(|n| n.trim().parse().ok()).unwrap_or(0),
+        indexed: cell(1).is_some_and(|n| n.trim() == "1"),
+    }
+}
+
+/// Tables with at least this many rows (and more than twice the cap) are sampled with
+/// `TABLESAMPLE` rather than read from the start. Below it the table spans too few pages for a
+/// page sample to come near the cap.
+pub const SAMPLE_MIN_ROWS: u64 = 100_000;
+/// At most this many distinct values are walked through an index (one seek each).
+pub const WALK: usize = 200;
+
 /// The most frequent values of the column containing `typed` (case-insensitively), prefix
-/// matches first, among the first `cap` rows read; at most [`LIMIT`] of them. With nothing
+/// matches first, among at most `cap` rows read; at most [`LIMIT`] of them. With nothing
 /// typed, NULL is among them when the column has NULLs.
-pub fn value_query(t: &Target, typed: &str, cap: u64) -> String {
+///
+/// A large table is read through a `TABLESAMPLE` of pages from all over it, because its first
+/// `cap` rows (in clustered key order) can miss values that only occur further on. When the
+/// column also leads an index, the distinct values are walked through it as well, one seek
+/// each (from the typed text when there is one, at most [`WALK`] of them): those are complete
+/// even when the sample misses them, and the ones the sample missed have a count of 0.
+pub fn value_query(t: &Target, typed: &str, cap: u64, size: Size) -> String {
     let col = quote_ident(&t.column.name);
+    let table = table_name(t);
     let cap = cap.max(1);
+    let sampled = size.rows >= SAMPLE_MIN_ROWS && size.rows > cap.saturating_mul(2);
+    let sample = if sampled { format!(" TABLESAMPLE ({cap} ROWS)") } else { String::new() };
     let esc = like_escape(typed);
     // With nothing typed there is no prefix rank (an ORDER BY constant would be a column position).
-    let (filter, first) = if typed.is_empty() {
-        (String::new(), String::new())
+    let (filter, first, prefix) = if typed.is_empty() {
+        (String::new(), String::new(), None)
     } else {
         let contains = literal(&format!("%{esc}%"), t.literal);
         let prefix = literal(&format!("{esc}%"), t.literal);
         (
             format!(" WHERE UPPER(s.v) LIKE UPPER({contains})"),
             format!("CASE WHEN UPPER(s.v) LIKE UPPER({prefix}) THEN 0 ELSE 1 END, "),
+            Some(prefix),
         )
     };
+    let read = format!("SELECT TOP ({cap}) {col} AS v FROM {table}{sample}");
+    if !(sampled && size.indexed) {
+        return format!(
+            "SET LOCK_TIMEOUT {LOCK_TIMEOUT_MS}; \
+             SELECT TOP ({LIMIT}) s.v, COUNT_BIG(*) AS n \
+             FROM ({read}) AS s{filter} \
+             GROUP BY s.v ORDER BY {first}n DESC, s.v"
+        );
+    }
+    // The walk: `MIN(col) WHERE col > @v` is one index seek. The variable has the column's
+    // kind of string type, so the comparison never converts the column (which would scan).
+    let var = match t.literal {
+        Literal::Ansi => "varchar(8000)",
+        Literal::Unicode => "nvarchar(4000)",
+    };
+    let (start, stop) = match &prefix {
+        Some(p) => (
+            format!(" WHERE {col} >= {}", literal(typed, t.literal)),
+            format!(" AND UPPER(@v) LIKE UPPER({p})"),
+        ),
+        None => (String::new(), String::new()),
+    };
+    // `#v` copies the column's type and collation, so it unions with the sample.
     format!(
-        "SET LOCK_TIMEOUT {LOCK_TIMEOUT_MS}; \
-         SELECT TOP ({LIMIT}) s.v, COUNT_BIG(*) AS n \
-         FROM (SELECT TOP ({cap}) {col} AS v FROM {table}) AS s{filter} \
-         GROUP BY s.v ORDER BY {first}n DESC, s.v",
-        table = table_name(t),
+        "SET LOCK_TIMEOUT {LOCK_TIMEOUT_MS}; SET NOCOUNT ON; \
+         IF OBJECT_ID('tempdb..#v') IS NOT NULL DROP TABLE #v; \
+         SELECT TOP (0) {col} AS v INTO #v FROM {table}; \
+         DECLARE @v {var}, @i int = 0; \
+         SELECT @v = MIN({col}) FROM {table}{start}; \
+         WHILE @v IS NOT NULL AND @i < {WALK}{stop} BEGIN \
+         INSERT #v (v) VALUES (@v); SET @i += 1; \
+         SELECT @v = MIN({col}) FROM {table} WHERE {col} > @v; END; \
+         SELECT TOP ({LIMIT}) s.v, SUM(s.n) AS n FROM (\
+         SELECT s.v, COUNT_BIG(*) AS n FROM ({read}) AS s{filter} GROUP BY s.v \
+         UNION ALL SELECT s.v, CAST(0 AS bigint) FROM #v AS s{filter}) AS s \
+         GROUP BY s.v ORDER BY {first}n DESC, s.v; \
+         DROP TABLE #v;"
     )
 }
 
@@ -399,7 +474,9 @@ pub fn items(values: &[Value], t: &Target, spot: &Spot, approximate: bool) -> Ve
                 Some(s) => s.replace(['\r', '\n', '\t'], " "),
                 None => insert.clone(),
             };
-            Some(Item { name, kind: Kind::Value, detail: count_label(v.count, approximate), insert, replace })
+            // Found through the index but not in the sample: rare, its count unknown.
+            let detail = if approximate && v.count == 0 { String::new() } else { count_label(v.count, approximate) };
+            Some(Item { name, kind: Kind::Value, detail, insert, replace })
         })
         .collect()
 }

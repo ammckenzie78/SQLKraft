@@ -14,7 +14,8 @@
 
 use std::time::{Duration, Instant};
 
-use sqlkraft::db::{AuthKind, Cell, ColumnMeta, ConnectionInfo, Event, Session};
+use sqlkraft::db::{AuthKind, Cell, ColumnMeta, ConnectionInfo, Encrypt, Event, Session};
+use sqlkraft::engine::Engine;
 use sqlkraft::explorer::{Children, Node, NodeKind};
 use sqlkraft::sql::{quote_ident, quote_literal, split_batches};
 
@@ -35,6 +36,24 @@ pub fn config() -> Option<ConnectionInfo> {
         _ => info.auth = AuthKind::Integrated,
     }
     Some(info)
+}
+
+/// PostgreSQL settings from the environment, or `None` to skip (see `tests/live_postgres.rs`).
+pub fn pg_config() -> Option<ConnectionInfo> {
+    let var = |n: &str| std::env::var(format!("SQLKRAFT_TEST_PG_{n}")).ok().filter(|s| !s.trim().is_empty());
+    let Some(server) = var("SERVER") else {
+        assert!(var("REQUIRED").as_deref() != Some("1"), "SQLKRAFT_TEST_PG_REQUIRED=1 but SQLKRAFT_TEST_PG_SERVER is not set");
+        return None;
+    };
+    let encrypt = if var("ENCRYPT").as_deref() == Some("off") { Encrypt::Off } else { Encrypt::Mandatory };
+    Some(ConnectionInfo {
+        engine: Engine::Postgres,
+        server,
+        user: var("USER").unwrap_or_else(|| "postgres".into()),
+        password: var("PASSWORD").unwrap_or_default(),
+        encrypt,
+        ..Default::default()
+    })
 }
 
 /// Returns the settings, or prints why the test is skipped.

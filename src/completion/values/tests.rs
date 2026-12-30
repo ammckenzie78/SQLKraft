@@ -166,33 +166,99 @@ fn like_escaping_and_literals() {
 #[test]
 fn value_query_is_bounded_escaped_and_ranks_prefixes_first() {
     let t = target("SELECT * FROM dbo.Places c WHERE c.City = 'ma|");
-    let q = value_query(&t, "m'a%_[", 200_000);
+    let small = Size { rows: 27, indexed: true };
+    let q = value_query(&t, "m'a%_[", 200_000, small);
     assert_eq!(
         q,
         "SET LOCK_TIMEOUT 1000; SELECT TOP (25) s.v, COUNT_BIG(*) AS n \
          FROM (SELECT TOP (200000) [City] AS v FROM [Shop].[dbo].[Places]) AS s \
          WHERE UPPER(s.v) LIKE UPPER(N'%m''a[%][_][[]%') \
-         GROUP BY s.v ORDER BY CASE WHEN UPPER(s.v) LIKE UPPER(N'm''a[%][_][[]%') THEN 0 ELSE 1 END, n DESC, s.v"
+         GROUP BY s.v ORDER BY CASE WHEN UPPER(s.v) LIKE UPPER(N'm''a[%][_][[]%') THEN 0 ELSE 1 END, n DESC, s.v",
+        "a small table is read whole, index or not"
     );
     // varchar: no N prefix; the cap is the setting's.
     let t = target("SELECT * FROM Places WHERE Code = 'ab|");
-    let q = value_query(&t, "ab", 50);
+    let q = value_query(&t, "ab", 50, small);
     assert!(q.contains("SELECT TOP (50) [Code] AS v FROM [Shop].[dbo].[Places]"), "{q}");
     assert!(q.contains("LIKE UPPER('%ab%')") && !q.contains("N'"), "{q}");
     // Nothing typed: every value (and NULL), most frequent first; never a 0-row cap.
-    let q = value_query(&t, "", 0);
+    let q = value_query(&t, "", 0, small);
     assert!(q.contains("TOP (1) [Code]") && !q.contains("WHERE") && q.ends_with("ORDER BY n DESC, s.v"), "{q}");
+    // A large table is sampled from all over, not read from its first rows (in clustered key
+    // order those can all lack a value common further on); a small one never is.
+    let big = |rows| Size { rows, indexed: false };
+    let q = value_query(&t, "tc", 200_000, big(8_687_127));
+    assert!(q.contains("FROM [Shop].[dbo].[Places] TABLESAMPLE (200000 ROWS)) AS s"), "{q}");
+    assert!(!q.contains("WHILE"), "no index, no walk: {q}");
+    assert!(!value_query(&t, "tc", 200_000, big(350_000)).contains("TABLESAMPLE"), "under twice the cap");
+    assert!(!value_query(&t, "tc", 10, big(99_999)).contains("TABLESAMPLE"), "too few pages to sample");
+    assert!(value_query(&t, "tc", 10, big(100_000)).contains("TABLESAMPLE (10 ROWS)"));
     // Names with odd characters are bracketed.
     let mut t = t;
     t.table = "Odd]Table".into();
     t.column.name = "Odd Col".into();
-    let q = value_query(&t, "x", 10);
+    let q = value_query(&t, "x", 10, small);
     assert!(q.contains("[Odd Col] AS v FROM [Shop].[dbo].[Odd]]Table]"), "{q}");
-    assert_eq!(
-        size_query(&t),
-        "SELECT CAST(ISNULL(SUM(p.rows), 0) AS bigint) FROM [Shop].sys.partitions p \
-         WHERE p.object_id = OBJECT_ID(N'[Shop].[dbo].[Odd]]Table]') AND p.index_id IN (0, 1)"
+    let q = size_query(&t);
+    assert!(
+        q.starts_with("SELECT CAST(ISNULL(SUM(p.rows), 0) AS bigint), CAST(CASE WHEN EXISTS (SELECT 1 FROM [Shop].sys.indexes i "),
+        "{q}"
     );
+    assert!(q.contains("AND ic.key_ordinal = 1 ") && q.contains("AND c.name = N'Odd Col')"), "{q}");
+    assert!(
+        q.ends_with("FROM [Shop].sys.partitions p WHERE p.object_id = OBJECT_ID(N'[Shop].[dbo].[Odd]]Table]') AND p.index_id IN (0, 1)"),
+        "{q}"
+    );
+    let cell = |s: &str| -> Cell { Some(s.to_string()) };
+    assert_eq!(size_from_rows(&[vec![cell("8687127"), cell("1")]]), Size { rows: 8_687_127, indexed: true });
+    assert_eq!(size_from_rows(&[vec![cell("12"), cell("0")]]), Size { rows: 12, indexed: false });
+    assert_eq!(size_from_rows(&[]), Size::default());
+}
+
+/// A large table whose column leads an index: the distinct values are walked by seeks from the
+/// typed text, and unioned with the sample's counts.
+#[test]
+fn value_query_walks_a_leading_index_column() {
+    let t = target("SELECT * FROM Places WHERE Code = 'ab|");
+    let size = Size { rows: 8_687_127, indexed: true };
+    let q = value_query(&t, "t'c", 200_000, size);
+    assert_eq!(
+        q,
+        "SET LOCK_TIMEOUT 1000; SET NOCOUNT ON; \
+         IF OBJECT_ID('tempdb..#v') IS NOT NULL DROP TABLE #v; \
+         SELECT TOP (0) [Code] AS v INTO #v FROM [Shop].[dbo].[Places]; \
+         DECLARE @v varchar(8000), @i int = 0; \
+         SELECT @v = MIN([Code]) FROM [Shop].[dbo].[Places] WHERE [Code] >= 't''c'; \
+         WHILE @v IS NOT NULL AND @i < 200 AND UPPER(@v) LIKE UPPER('t''c%') BEGIN \
+         INSERT #v (v) VALUES (@v); SET @i += 1; \
+         SELECT @v = MIN([Code]) FROM [Shop].[dbo].[Places] WHERE [Code] > @v; END; \
+         SELECT TOP (25) s.v, SUM(s.n) AS n FROM (\
+         SELECT s.v, COUNT_BIG(*) AS n FROM (SELECT TOP (200000) [Code] AS v FROM [Shop].[dbo].[Places] TABLESAMPLE (200000 ROWS)) AS s \
+         WHERE UPPER(s.v) LIKE UPPER('%t''c%') GROUP BY s.v \
+         UNION ALL SELECT s.v, CAST(0 AS bigint) FROM #v AS s WHERE UPPER(s.v) LIKE UPPER('%t''c%')) AS s \
+         GROUP BY s.v ORDER BY CASE WHEN UPPER(s.v) LIKE UPPER('t''c%') THEN 0 ELSE 1 END, n DESC, s.v; \
+         DROP TABLE #v;"
+    );
+    // Nothing typed: the walk starts at the lowest value and has no prefix to stop at.
+    let q = value_query(&t, "", 200_000, size);
+    assert!(q.contains("SELECT @v = MIN([Code]) FROM [Shop].[dbo].[Places]; WHILE @v IS NOT NULL AND @i < 200 BEGIN"), "{q}");
+    // nvarchar: an nvarchar variable, so the seek never converts the column.
+    let t = target("SELECT * FROM dbo.Places c WHERE c.City = 'ma|");
+    let q = value_query(&t, "ma", 200_000, size);
+    assert!(q.contains("DECLARE @v nvarchar(4000)") && q.contains("WHERE [City] >= N'ma'"), "{q}");
+    // Not sampled (small enough to read whole): no walk needed.
+    assert!(!value_query(&t, "ma", 200_000, Size { rows: 300_000, indexed: true }).contains("WHILE"));
+}
+
+#[test]
+fn walked_values_missing_from_the_sample_show_no_count() {
+    let t = target("SELECT * FROM Places WHERE Code = 'ab|");
+    let text = "SELECT * FROM Places WHERE Code = 'ab";
+    let spot = spot(text, text.len()).unwrap();
+    let got = items(&[v("ABC", 12), v("ABD", 0)], &t, &spot, true);
+    assert_eq!(got.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>(), ["~12", ""]);
+    let got = items(&[v("ABD", 0)], &t, &spot, false);
+    assert_eq!(got[0].detail, "0", "an exact count of 0 stays");
 }
 
 #[test]

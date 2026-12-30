@@ -3,6 +3,8 @@
 use tokio::sync::oneshot;
 
 use crate::db::{Cell, FetchResult, Session};
+use crate::engine::Engine;
+use crate::pg;
 use crate::sql::{quote_ident, quote_literal};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -16,13 +18,21 @@ pub enum NodeKind {
     ProgrammabilityFolder { db: String },
     ProceduresFolder { db: String },
     FunctionsFolder { db: String },
+    /// PostgreSQL only.
+    MatViewsFolder { db: String },
     Table { db: String, schema: String, name: String },
     View { db: String, schema: String, name: String },
     Procedure { db: String, schema: String, name: String },
     Function { db: String, schema: String, name: String, table_valued: bool },
+    /// A PostgreSQL materialized view.
+    MatView { db: String, schema: String, name: String },
+    /// A PostgreSQL function or procedure. Overloads share a name, so `args` (its identity
+    /// arguments, as `DROP FUNCTION` takes them) and `oid` tell them apart.
+    PgRoutine { db: String, schema: String, name: String, oid: String, args: String, procedure: bool },
     ColumnsFolder { db: String, object_id: String },
     IndexesFolder { db: String, object_id: String },
-    /// `object_id` is the same `OBJECT_ID(N'...')` expression as the parent folder's.
+    /// `object_id` is the same expression as the parent folder's: `OBJECT_ID(N'...')`, or
+    /// `'...'::regclass` on PostgreSQL.
     Column { db: String, object_id: String, name: String },
     Index { db: String, object_id: String, name: String },
     SecurityFolder,
@@ -46,8 +56,9 @@ impl NodeKind {
             NodeKind::Server => "🖥",
             NodeKind::Database { .. } => "🛢",
             NodeKind::Table { .. } => "▦",
-            NodeKind::View { .. } => "👁",
-            NodeKind::Procedure { .. } => "⚙",
+            NodeKind::View { .. } | NodeKind::MatView { .. } => "👁",
+            NodeKind::Procedure { .. } | NodeKind::PgRoutine { procedure: true, .. } => "⚙",
+            NodeKind::PgRoutine { .. } => "ƒ",
             NodeKind::Function { .. } => "ƒ",
             NodeKind::Job { .. } => "📋",
             NodeKind::JobSchedule { .. } => "📅",
@@ -67,6 +78,7 @@ impl NodeKind {
             NodeKind::Column { .. }
                 | NodeKind::Index { .. }
                 | NodeKind::Login { .. }
+                | NodeKind::PgRoutine { .. }
                 | NodeKind::JobStep { .. }
                 | NodeKind::JobSchedule { .. }
                 | NodeKind::Leaf
@@ -81,6 +93,9 @@ impl NodeKind {
             | NodeKind::ProgrammabilityFolder { db }
             | NodeKind::ProceduresFolder { db }
             | NodeKind::FunctionsFolder { db }
+            | NodeKind::MatViewsFolder { db }
+            | NodeKind::MatView { db, .. }
+            | NodeKind::PgRoutine { db, .. }
             | NodeKind::Table { db, .. }
             | NodeKind::View { db, .. }
             | NodeKind::Procedure { db, .. }
@@ -93,7 +108,15 @@ impl NodeKind {
         }
     }
 
-    /// `[schema].[name]` for objects.
+    /// The object's name, quoted for `engine`.
+    pub fn object_name_for(&self, engine: Engine) -> Option<String> {
+        match engine {
+            Engine::SqlServer => self.object_name(),
+            Engine::Postgres => pg::explorer::object_name(self),
+        }
+    }
+
+    /// `[schema].[name]` for SQL Server objects.
     pub fn object_name(&self) -> Option<String> {
         match self {
             NodeKind::Table { schema, name, .. }
@@ -156,6 +179,8 @@ pub struct Node {
     /// A read-only database (kept apart from the badge, which a bad state can override), for
     /// [`DbFilter`].
     pub read_only: bool,
+    /// The connection's engine, known once loading starts.
+    engine: Engine,
 }
 
 impl Node {
@@ -165,7 +190,7 @@ impl Node {
         } else {
             Children::NotLoaded
         };
-        Self { label: label.into(), kind, children, id: next_id(), badge: Badge::None, read_only: false }
+        Self { label: label.into(), kind, children, id: next_id(), badge: Badge::None, read_only: false, engine: Engine::SqlServer }
     }
 
     /// Marks a login, job or schedule as disabled: shown by the icon, not the label.
@@ -176,7 +201,7 @@ impl Node {
         self
     }
 
-    fn folder(label: &str, kind: NodeKind) -> Self {
+    pub(crate) fn folder(label: &str, kind: NodeKind) -> Self {
         Self::new(label, kind)
     }
 
@@ -189,10 +214,15 @@ impl Node {
         if !matches!(self.children, Children::NotLoaded) {
             return;
         }
-        match static_children(&self.kind) {
+        self.engine = session.info.engine;
+        let (fixed, query) = match self.engine {
+            Engine::SqlServer => (static_children(&self.kind), children_query(&self.kind)),
+            Engine::Postgres => (pg::explorer::static_children(&self.kind), pg::explorer::children_query(&self.kind)),
+        };
+        match fixed {
             Some(children) => self.children = Children::Loaded(children),
-            None => match children_query(&self.kind) {
-                Some(sql) => self.children = Children::Loading(session.fetch(sql)),
+            None => match query {
+                Some(sql) => self.children = Children::Loading(session.fetch_in(self.kind.database(), sql)),
                 None => self.children = Children::Loaded(Vec::new()),
             },
         }
@@ -203,7 +233,7 @@ impl Node {
         if let Children::Loading(rx) = &mut self.children {
             match rx.try_recv() {
                 Ok(Ok((_, rows))) => {
-                    self.children = Children::Loaded(build_children(&self.kind, rows));
+                    self.children = Children::Loaded(build_children(self.engine, &self.kind, rows));
                 }
                 Ok(Err(e)) => self.children = Children::Failed(format!("{e:#}")),
                 Err(oneshot::error::TryRecvError::Empty) => {}
@@ -411,8 +441,27 @@ fn s(row: &[Cell], i: usize) -> String {
     row.get(i).cloned().flatten().unwrap_or_default()
 }
 
-fn build_children(kind: &NodeKind, rows: Vec<Vec<Cell>>) -> Vec<Node> {
+fn build_children(engine: Engine, kind: &NodeKind, rows: Vec<Vec<Cell>>) -> Vec<Node> {
     match kind {
+        NodeKind::FunctionsFolder { db } | NodeKind::ProceduresFolder { db } if engine == Engine::Postgres => rows
+            .iter()
+            .map(|r| {
+                let kind = NodeKind::PgRoutine {
+                    db: db.clone(),
+                    schema: s(r, 0),
+                    name: s(r, 1),
+                    oid: s(r, 2),
+                    args: s(r, 3),
+                    procedure: matches!(kind, NodeKind::ProceduresFolder { .. }),
+                };
+                Node::new(format!("{}.{}({})", s(r, 0), s(r, 1), s(r, 3)), kind)
+            })
+            .collect(),
+        NodeKind::MatViewsFolder { db } => objects(&rows, |schema, name| NodeKind::MatView {
+            db: db.clone(),
+            schema,
+            name,
+        }),
         NodeKind::DatabasesFolder => {
             let mut v = vec![Node::folder("System Databases", NodeKind::SystemDatabasesFolder)];
             for r in rows.iter().filter(|r| s(r, 1) == "0") {
@@ -560,7 +609,7 @@ pub fn type_spec(ty: &str, max_length: &str, precision: &str, scale: &str) -> St
                 format!("{ty}({})", len / 2)
             }
         }
-        "decimal" | "numeric" => format!("{ty}({precision},{scale})"),
+        "decimal" | "numeric" if !precision.is_empty() => format!("{ty}({precision},{scale})"),
         "datetime2" | "time" | "datetimeoffset" => format!("{ty}({scale})"),
         _ => ty.to_string(),
     }
@@ -724,6 +773,7 @@ mod tests {
     fn read_only_databases() {
         let c = |v: &[&str]| -> Vec<Cell> { v.iter().map(|x| Some(x.to_string())).collect() };
         let dbs = build_children(
+            Engine::SqlServer,
             &NodeKind::DatabasesFolder,
             vec![c(&["shop", "0", "ONLINE", "0", "0"]), c(&["imis_2019", "0", "ONLINE", "0", "1"])],
         );
@@ -774,7 +824,7 @@ mod tests {
     #[test]
     fn agent_children() {
         let c = |v: &[&str]| -> Vec<Cell> { v.iter().map(|x| Some(x.to_string())).collect() };
-        let jobs = build_children(&NodeKind::JobsFolder, vec![c(&["A-1", "Backup", "1"]), c(&["B-2", "Old", "0"])]);
+        let jobs = build_children(Engine::SqlServer, &NodeKind::JobsFolder, vec![c(&["A-1", "Backup", "1"]), c(&["B-2", "Old", "0"])]);
         let labels: Vec<_> = jobs.iter().map(|n| n.label.as_str()).collect();
         assert_eq!(labels, ["Backup", "Old"]);
         assert_eq!(jobs[0].badge, Badge::None);
@@ -782,6 +832,7 @@ mod tests {
         assert_eq!(jobs[1].kind, NodeKind::Job { job_id: "B-2".into(), name: "Old".into() });
 
         let steps = build_children(
+            Engine::SqlServer,
             &NodeKind::JobStepsFolder { job_id: "A-1".into() },
             vec![c(&["1", "Full", "TSQL"]), c(&["2", "Copy", "CmdExec"])],
         );
@@ -795,6 +846,7 @@ mod tests {
     fn disabled_logins_and_schedules() {
         let c = |v: &[&str]| -> Vec<Cell> { v.iter().map(|x| Some(x.to_string())).collect() };
         let logins = build_children(
+            Engine::SqlServer,
             &NodeKind::LoginsFolder,
             vec![c(&["sa", "SQL_LOGIN", "1"]), c(&["app", "SQL_LOGIN", "0"])],
         );
@@ -802,6 +854,7 @@ mod tests {
         assert_eq!((logins[0].badge, logins[1].badge), (Badge::Disabled, Badge::None));
 
         let schedules = build_children(
+            Engine::SqlServer,
             &NodeKind::JobSchedulesFolder { job_id: "A-1".into() },
             vec![c(&["7", "Nightly", "0"])],
         );
