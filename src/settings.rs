@@ -113,7 +113,7 @@ impl Settings {
     pub fn remember(&mut self, info: &ConnectionInfo) {
         let mut info = info.clone();
         info.password.clear();
-        self.recent.retain(|r| !(r.server.eq_ignore_ascii_case(&info.server) && r.user == info.user && r.auth == info.auth));
+        self.recent.retain(|r| !r.same_login(&info));
         self.recent.insert(0, info);
         self.recent.truncate(15);
         self.save();

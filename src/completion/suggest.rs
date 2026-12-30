@@ -1,7 +1,9 @@
 //! What to offer in a [`Context`], best first, and what to insert.
 
-use super::{Catalog, Clause, Context, Item, Kind, ObjKind, ProcCall, TableRef, needs_quoting, quote_unless_plain, score};
-use crate::sql::{FUNCTIONS, KEYWORDS, quote_ident};
+use super::{Catalog, Clause, Context, Item, Kind, ObjKind, ProcCall, TableRef, quote_unless_plain, score};
+use crate::engine::Engine;
+use crate::pg::lex;
+use crate::sql::{FUNCTIONS, KEYWORDS};
 
 /// What [`suggest`] knows about the connection.
 pub struct Metadata<'a> {
@@ -40,11 +42,19 @@ impl<'m> Builder<'_, 'm> {
 
     /// The real name of a database the server has, if `name` is one.
     fn database(&self, name: &str) -> Option<String> {
+        if !self.cross_database() {
+            return None;
+        }
         self.meta.databases.iter().find(|d| d.eq_ignore_ascii_case(name)).cloned()
     }
 
+    /// Whether queries can name other databases (`db.schema.table`).
+    fn cross_database(&self) -> bool {
+        self.ctx.engine == Engine::SqlServer
+    }
+
     fn quote(&self, name: &str) -> String {
-        if self.ctx.bracketed || needs_quoting(name) { quote_ident(name) } else { name.to_string() }
+        if self.ctx.bracketed { self.ctx.engine.quote_ident(name) } else { quote_unless_plain(self.ctx.engine, name) }
     }
 
     fn push(&mut self, prio: u8, kind: Kind, name: &str, detail: String, insert: String) {
@@ -52,7 +62,7 @@ impl<'m> Builder<'_, 'm> {
     }
 
     fn columns_of(&mut self, db: Option<&str>, schema: Option<&str>, name: &str, prio: u8) {
-        let db = db.unwrap_or(self.meta.current_db).to_string();
+        let db = db.filter(|_| self.cross_database()).unwrap_or(self.meta.current_db).to_string();
         let Some(cat) = self.catalog(&db) else { return };
         let Some(obj) = cat.find(schema, name) else { return };
         for c in cat.columns(&obj.schema, &obj.name) {
@@ -62,7 +72,7 @@ impl<'m> Builder<'_, 'm> {
     }
 
     /// Objects of `cat` fitting the clause; `schema` limits them to one schema (and inserts
-    /// bare names), otherwise non-dbo objects are inserted schema-qualified.
+    /// bare names), otherwise objects outside the default schema are inserted schema-qualified.
     fn objects(&mut self, cat: &Catalog, schema: Option<&str>, prio: u8) {
         let clause = self.ctx.clause;
         for o in &cat.objects {
@@ -87,11 +97,13 @@ impl<'m> Builder<'_, 'm> {
                 ObjKind::ScalarFunction => (Kind::Function, o.schema.clone()),
                 ObjKind::TableFunction => (Kind::Function, format!("{} · table-valued", o.schema)),
             };
-            // Scalar functions must be called schema-qualified.
-            let qualify =
-                schema.is_none() && (!o.schema.eq_ignore_ascii_case("dbo") || o.kind == ObjKind::ScalarFunction);
+            // SQL Server's scalar functions must be called schema-qualified.
+            let engine = self.ctx.engine;
+            let qualify = schema.is_none()
+                && (!o.schema.eq_ignore_ascii_case(engine.default_schema())
+                    || (engine == Engine::SqlServer && o.kind == ObjKind::ScalarFunction));
             let insert = if qualify {
-                format!("{}.{}", quote_unless_plain(&o.schema), self.quote(&o.name))
+                format!("{}.{}", quote_unless_plain(engine, &o.schema), self.quote(&o.name))
             } else {
                 self.quote(&o.name)
             };
@@ -123,6 +135,9 @@ impl<'m> Builder<'_, 'm> {
     }
 
     fn databases(&mut self, prio: u8) {
+        if !self.cross_database() {
+            return;
+        }
         for d in self.meta.databases {
             let insert = self.quote(d);
             self.push(prio, Kind::Database, d, String::new(), insert);
@@ -135,10 +150,14 @@ impl<'m> Builder<'_, 'm> {
             !letters.is_empty() && letters.iter().all(|c| c.is_lowercase())
         };
         let case = |w: &str| if lower { w.to_lowercase() } else { w.to_string() };
-        for f in FUNCTIONS {
+        let (functions, keywords): (_, &[&[&str]]) = match self.ctx.engine {
+            Engine::SqlServer => (FUNCTIONS, &[KEYWORDS]),
+            Engine::Postgres => (lex::FUNCTIONS, &[lex::RESERVED, lex::KEYWORDS]),
+        };
+        for f in functions {
             self.push(prio_fn, Kind::Function, f, "built-in".into(), case(f));
         }
-        for k in KEYWORDS {
+        for k in keywords.iter().copied().flatten() {
             self.push(prio_kw, Kind::Keyword, k, String::new(), case(k));
         }
     }
@@ -175,7 +194,7 @@ impl<'m> Builder<'_, 'm> {
                 }
             }
             [a, b] => {
-                let schema = if b.is_empty() { "dbo" } else { b.as_str() };
+                let schema = if b.is_empty() { self.ctx.engine.default_schema() } else { b.as_str() };
                 if let Some(db) = self.database(a)
                     && let Some(cat) = self.catalog(&db)
                     && cat.has_schema(schema)

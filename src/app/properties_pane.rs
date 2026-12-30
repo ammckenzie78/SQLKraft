@@ -54,7 +54,7 @@ impl SqlKraftApp {
             NodeKind::Server => properties::connection_properties(&server.info, server.facts.as_ref()),
             _ => Vec::new(),
         };
-        let state = match properties::query(&sel.kind) {
+        let state = match properties::query_for(server.info.engine, &sel.kind) {
             None => PropsState::Loaded(Vec::new()),
             // Leaving the state empty retries on the next frame, once the connection is up.
             Some(_) if server.state == ConnState::Connecting => {
@@ -62,7 +62,7 @@ impl SqlKraftApp {
                 return;
             }
             Some(_) if server.state != ConnState::Connected => PropsState::Failed("Not connected.".into()),
-            Some(q) => PropsState::Loading(server.session.fetch(q.sql.clone()), q),
+            Some(q) => PropsState::Loading(server.session.fetch_in(sel.kind.database(), q.sql.clone()), q),
         };
         self.props = Some(PropsView { for_selection: sel.clone(), connection, state: Some(state) });
     }

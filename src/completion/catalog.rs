@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use crate::db::Cell;
+use crate::engine::Engine;
 use crate::explorer::type_spec;
-use crate::sql::{self, Tok, quote_ident};
+use crate::sql::{Tok, quote_ident};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjKind {
@@ -70,6 +71,7 @@ pub struct Param {
 /// One database's schemas, objects, columns and procedure parameters.
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
+    engine: Engine,
     pub schemas: Vec<String>,
     pub objects: Vec<DbObject>,
     /// Keyed by lower-cased (schema, object).
@@ -79,6 +81,20 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// The four catalog queries for `db` on `engine`; PostgreSQL's run connected to it.
+    pub fn queries_for(engine: Engine, db: &str) -> [String; 4] {
+        match engine {
+            Engine::SqlServer => Self::queries(db),
+            Engine::Postgres => crate::pg::explorer::completion_queries(),
+        }
+    }
+
+    /// Marks which engine the catalog came from (SQL Server unless said otherwise).
+    pub fn for_engine(mut self, engine: Engine) -> Self {
+        self.engine = engine;
+        self
+    }
+
     /// Schemas, objects, columns and procedure parameters of `db`, always named through
     /// `[db].sys...` so the result never depends on the session's current database.
     pub fn queries(db: &str) -> [String; 4] {
@@ -155,14 +171,14 @@ impl Catalog {
                 output: s(r, 7) == "1",
             });
         }
-        Self { schemas: schemas.iter().map(|r| s(r, 0)).collect(), objects, columns: map, params: by_proc }
+        Self { engine: Engine::SqlServer, schemas: schemas.iter().map(|r| s(r, 0)).collect(), objects, columns: map, params: by_proc }
     }
 
     pub fn has_schema(&self, schema: &str) -> bool {
         self.schemas.iter().any(|s| s.eq_ignore_ascii_case(schema))
     }
 
-    /// An object by name; without a schema, `dbo` wins, then any schema.
+    /// An object by name; without a schema, `dbo` (`public`) wins, then any schema.
     pub fn find(&self, schema: Option<&str>, name: &str) -> Option<&DbObject> {
         let named = |o: &&DbObject| o.name.eq_ignore_ascii_case(name);
         match schema.filter(|s| !s.is_empty()) {
@@ -170,7 +186,7 @@ impl Catalog {
             None => {
                 let mut it = self.objects.iter().filter(named);
                 let first = it.clone().next();
-                it.find(|o| o.schema.eq_ignore_ascii_case("dbo")).or(first)
+                it.find(|o| o.schema.eq_ignore_ascii_case(self.engine.default_schema())).or(first)
             }
         }
     }
@@ -188,7 +204,12 @@ impl Catalog {
 /// True when `script` may change the schema (CREATE / ALTER / DROP, `SELECT ... INTO`,
 /// `sp_rename`), so cached metadata should be reloaded after it runs.
 pub fn has_ddl(script: &str) -> bool {
-    let toks = sql::tokenize(script);
+    script_has_ddl(Engine::SqlServer, script)
+}
+
+/// [`has_ddl`] for a script in `engine`'s SQL. A `DO` block may contain anything.
+pub fn script_has_ddl(engine: Engine, script: &str) -> bool {
+    let toks = engine.tokenize(script);
     let mut prev: Option<&str> = None;
     for (k, r) in &toks {
         let w = &script[r.clone()];
@@ -201,6 +222,7 @@ pub fn has_ddl(script: &str) -> bool {
             {
                 return true;
             }
+            Tok::Keyword if w.eq_ignore_ascii_case("DO") && prev.is_none_or(|p| p == ";") => return true,
             Tok::Identifier if w.eq_ignore_ascii_case("sp_rename") => return true,
             _ => {}
         }

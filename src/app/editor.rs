@@ -6,7 +6,8 @@ use eframe::egui::{self, Color32, FontId, RichText, TextFormat, text::LayoutJob}
 use super::completion_popup::{self, CompletionOpts, MetaCache};
 use super::multi_caret;
 use super::query_tab::QueryTab;
-use crate::sql::{self, Tok};
+use crate::engine::Engine;
+use crate::sql::Tok;
 
 pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark: bool, meta: &mut MetaCache, opts: &CompletionOpts) {
     let font = FontId::monospace(font_size);
@@ -21,6 +22,7 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
     let focused = ui.memory(|m| m.has_focus(id));
     let kept = tab.selection.filter(|(a, b)| !focused && a != b);
     let find = &tab.find;
+    let engine = tab.engine();
     let cache = &mut tab.highlight_cache;
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
         let text = buf.as_str();
@@ -28,6 +30,7 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             text.hash(&mut h);
+            engine.hash(&mut h);
             find_key.hash(&mut h);
             kept.hash(&mut h);
             h.finish()
@@ -35,7 +38,7 @@ pub(super) fn editor(ui: &mut egui::Ui, tab: &mut QueryTab, font_size: f32, dark
         let mut job = match cache {
             Some((h, s, d, job)) if *h == hash && *s == font_size && *d == dark => job.clone(),
             _ => {
-                let mut job = highlight(text, &font, dark);
+                let mut job = highlight(engine, text, &font, dark);
                 if let Some((a, b)) = kept {
                     paint_inactive_selection(&mut job, text, a, b, dark);
                 }
@@ -143,7 +146,7 @@ fn paint_inactive_selection(job: &mut LayoutJob, text: &str, a: usize, b: usize,
     job.sections = sections;
 }
 
-fn highlight(text: &str, font: &FontId, dark: bool) -> LayoutJob {
+fn highlight(engine: Engine, text: &str, font: &FontId, dark: bool) -> LayoutJob {
     let (kw, func, string, comment, number, var, op, ident) = if dark {
         (
             Color32::from_rgb(86, 156, 214),
@@ -168,7 +171,7 @@ fn highlight(text: &str, font: &FontId, dark: bool) -> LayoutJob {
         )
     };
     let mut job = LayoutJob::default();
-    for (tok, range) in sql::tokenize(text) {
+    for (tok, range) in engine.tokenize(text) {
         let color = match tok {
             Tok::Keyword => kw,
             Tok::Function => func,

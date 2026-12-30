@@ -133,6 +133,51 @@ jobs:
           SQLKRAFT_TEST_REQUIRED: "1"
         run: cargo test --locked -- --nocapture
 
+  live-postgres:
+    name: Live tests (PostgreSQL ${{ matrix.version }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported version and the newest.
+        version: ["12", "18"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.version }}
+        env:
+          POSTGRES_USER: sqlkraft_test
+          # Throwaway container that lives only for this job.
+          POSTGRES_PASSWORD: Ci-${{ github.run_id }}-${{ github.run_attempt }}-Pg
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sqlkraft_test -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libgl1-mesa-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libwayland-dev
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Live tests
+        env:
+          SQLKRAFT_TEST_PG_SERVER: localhost:5432
+          SQLKRAFT_TEST_PG_USER: sqlkraft_test
+          SQLKRAFT_TEST_PG_PASSWORD: Ci-${{ github.run_id }}-${{ github.run_attempt }}-Pg
+          # The image has no TLS certificate.
+          SQLKRAFT_TEST_PG_ENCRYPT: "off"
+          SQLKRAFT_TEST_PG_REQUIRED: "1"
+        run: cargo test --locked --test live_postgres --test ui -- --nocapture
+
   windows:
     name: Windows x64
     runs-on: windows-latest
